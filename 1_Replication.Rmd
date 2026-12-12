@@ -1,0 +1,89 @@
+---
+title: "1_Replication"
+output: html_document
+---
+
+## 1. Data Preparation
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(survey)
+
+adult <- read_csv(
+  "adult25.csv",
+  col_select = c(AGEP_A, SEX_A, MNPSYMP_A, MNPRXMED_A,
+                 WTFA_A, PSTRAT, PPSU),
+  show_col_types = FALSE
+) %>%
+  mutate(
+    age_group = cut(
+      AGEP_A,
+      breaks = c(40, 44, 48, 52, 56, 61),
+      labels = c("40-43", "44-47", "48-51", "52-55", "56-60"),
+      right = FALSE
+    ),
+    symptom = as.integer(MNPSYMP_A == 1),
+    medication = as.integer(MNPRXMED_A == 1)
+  )
+```
+
+## 2. Survey Design
+
+```{r survey-design}
+nhis <- svydesign(
+  ids = ~PPSU,
+  strata = ~PSTRAT,
+  weights = ~WTFA_A,
+  data = adult,
+  nest = TRUE
+)
+
+# Women aged 40-60 within the menopause module
+eligible <- subset(
+  nhis,
+  SEX_A == 2 & !is.na(age_group) & !is.na(MNPSYMP_A)
+)
+
+# Symptomatic women with valid medication responses
+symptomatic <- subset(
+  eligible,
+  MNPSYMP_A == 1 & MNPRXMED_A %in% c(1, 2)
+)
+```
+
+## 3. Benchmark Replication
+
+```{r benchmark-replication}
+symptom_rate <- svymean(~symptom, eligible)
+
+medication_rate <- svymean(~medication, symptomatic)
+
+medication_age <- svyby(
+  ~medication,
+  ~age_group,
+  symptomatic,
+  svymean
+)
+
+benchmark <- tibble(
+  Outcome = c("Menopausal symptoms",
+              rep("Prescription medication", 1 + nrow(medication_age))),
+  Age = c("Overall", "Overall", as.character(medication_age$age_group)),
+  Official = c(49.4, 15.6, 12.3, 9.9, 12.8, 21.9, 17.7),
+  Replicated = 100 * c(
+    coef(symptom_rate),
+    coef(medication_rate),
+    coef(medication_age)
+  )
+) %>%
+  mutate(
+    Difference_pp = Replicated - Official,
+    Status = if_else(abs(Difference_pp) <= 0.5, "Pass", "Review")
+  )
+
+knitr::kable(
+  benchmark,
+  digits = 2,
+  caption = "Table S2. Replication of NCHS Data Brief No. 575"
+)
+```
