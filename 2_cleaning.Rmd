@@ -3,3 +3,257 @@ title: "2_cleaning"
 output: html_document
 ---
 
+## 1. Data Import and Validation
+
+```{r import}
+adult <- read.csv("adult25.csv")
+inc <- read.csv("adultinc25.csv")
+
+ids <- sort(unique(inc$IMPNUM_A))
+
+# Verify respondent IDs and imputation structure
+stopifnot(
+  !anyNA(adult$HHX),
+  !anyDuplicated(adult$HHX),
+  !anyNA(inc$IMPNUM_A),
+  identical(ids, 1:10),
+  !anyDuplicated(inc[c("HHX", "IMPNUM_A")]),
+  all(inc$HHX %in% adult$HHX),
+  nrow(inc) == nrow(adult) * length(ids),
+  all(adult$WTFA_A > 0),
+  !anyNA(adult[c("PPSU", "PSTRAT")])
+)
+```
+
+## 2. Variable Selection
+
+```{r selection}
+# Recode binary responses and preserve missing values
+yes <- function(x) match(x, c(2, 1)) - 1L
+
+group <- function(x, breaks, labels) {
+  cut(x, breaks, labels, right = FALSE)
+}
+
+d <- adult[c(
+  "HHX", "WTFA_A", "PSTRAT", "PPSU",
+  "SEX_A", "AGEP_A",
+  "HYSTEV1_A", "OVREMEV_A", "PREGNOW_A", "LIVEBIRTH1_A",
+  "MNPSYMP_A", "MNPRXMED_A",
+  "EDUCP_A", "HISPALLP_A", "URBRRL23", "REGION",
+  "PHSTAT_A", "COVER_A", "COVER65_A",
+  "USUALPL_A", "USPLKIND_A",
+  "CANEV_A", "BREASCAN_A"
+)]
+```
+
+## 3. Study Population and Outcome
+
+```{r population}
+d <- within(d, {
+  age <- ifelse(AGEP_A %in% 18:85, AGEP_A, NA_integer_)
+
+  # NHIS menopause module eligibility
+  eligible <- SEX_A %in% 2 & age %in% 40:70 &
+    HYSTEV1_A %in% c(2, 7, 9) &
+    OVREMEV_A %in% c(2, 7, 9) &
+    PREGNOW_A %in% c(2, 7, 9, NA) &
+    LIVEBIRTH1_A %in% c(2, 7, 9, NA)
+
+  symptom <- yes(MNPSYMP_A)
+  medication <- yes(MNPRXMED_A)
+
+  # Extended and primary study populations
+  sample70 <- eligible & symptom %in% 1 & !is.na(medication)
+  sample60 <- sample70 & age %in% 40:60
+})
+```
+
+## 4. Sociodemographic Variables
+
+```{r demographics}
+d <- within(d, {
+  education <- group(
+    EDUCP_A, c(1, 5, 8, 11),
+    c("High school or less",
+      "Some college or associate",
+      "Bachelor or higher")
+  )
+
+  race <- group(
+    HISPALLP_A, c(1, 2, 3, 4, 5, 8),
+    c("Hispanic", "NH White", "NH Black",
+      "NH Asian", "NH other or multiple")
+  )
+
+  region <- factor(
+    REGION, 1:4,
+    c("Northeast", "Midwest", "South", "West")
+  )
+
+  urban <- factor(
+    URBRRL23, 1:4,
+    c("Large central", "Large fringe",
+      "Medium/small metro", "Nonmetro")
+  )
+
+  health <- group(
+    PHSTAT_A, c(1, 3, 4, 6),
+    c("Excellent/very good", "Good", "Fair/poor")
+  )
+})
+```
+
+## 5. Healthcare Access
+
+```{r access}
+d <- within(d, {
+  # Insurance hierarchy for adults under 65
+  insurance <- factor(
+    COVER_A, 1:4,
+    c("Private", "Public/other",
+      "Public/other", "Uninsured")
+  )
+
+  # Insurance hierarchy for adults aged 65 and older
+  insurance65 <- factor(
+    COVER65_A, 1:6,
+    c("Private", "Dual eligible", "Medicare Advantage",
+      "Medicare only", "Other", "Uninsured")
+  )
+
+  insurance_ext <- factor(
+    ifelse(age >= 65,
+           as.character(insurance65),
+           as.character(insurance))
+  )
+
+  # Usual source of care
+  usual_care <- c(1L, 0L, 1L)[match(USUALPL_A, 1:3)]
+
+  # Alternative definition for sensitivity analysis
+  usual_non_er <- ifelse(
+    usual_care == 0, 0L,
+    c(1L, 1L, 0L, 1L, 1L, 0L)[match(USPLKIND_A, 1:6)]
+  )
+})
+
+# Cost-related barriers to medical care
+d$delay <- yes(adult$MEDDL12M_A)
+d$unmet <- yes(adult$MEDNG12M_A)
+
+d$cost_barrier <- as.integer(d$delay == 1 | d$unmet == 1)
+```
+
+## 6. Health-related Variables
+
+```{r health}
+# Menstrual history
+d$period12m <- yes(adult$MNPPD12M_A)
+d$period_stopped_tx <- yes(adult$MNPSTPMED_A)
+
+# Cancer site was asked only after a positive cancer history
+d$breast_cancer <- with(
+  d,
+  ifelse(CANEV_A == 2, 0L,
+         ifelse(CANEV_A == 1, yes(BREASCAN_A), NA_integer_))
+)
+
+d$stroke <- yes(adult$STREV_A)
+d$chd <- yes(adult$CHDEV_A)
+
+d$clinical_history <- with(
+  d,
+  as.integer(breast_cancer == 1 | stroke == 1 | chd == 1)
+)
+
+# Chronic disease burden
+conditions <- c(
+  hypertension = "HYPEV_A",
+  diabetes = "DIBEV_A",
+  copd = "COPDEV_A",
+  arthritis = "ARTHEV_A"
+)
+
+d[names(conditions)] <- lapply(
+  adult[unname(conditions)], yes
+)
+
+d$chronic_count <- rowSums(d[names(conditions)])
+```
+
+## 7. Income and Multiple Imputation
+
+```{r income}
+stopifnot(
+  all(inc$RATCAT_A %in% 1:14),
+  all(inc$IMPINCFLG_A %in% 0:2)
+)
+
+# Primary income classification
+inc$income <- group(
+  inc$RATCAT_A, c(1, 8, 12, 15),
+  c("<200%", "200-399%", "400%+")
+)
+
+# Alternative income classification
+inc$income4 <- group(
+  inc$RATCAT_A, c(1, 4, 8, 12, 15),
+  c("<100%", "100-199%", "200-399%", "400%+")
+)
+
+inc$income_imputed <- inc$IMPINCFLG_A > 0
+```
+
+## 8. Data Integration
+
+```{r integration}
+clean <- merge(
+  d, inc[names(inc) != "RECTYPE"],
+  by = "HHX", sort = FALSE
+)
+
+clean <- clean[order(clean$IMPNUM_A, clean$HHX), ]
+rownames(clean) <- NULL
+```
+
+## 9. Complete-case Analysis Sample
+
+```{r complete-case}
+model_vars <- c(
+  "income", "education", "age", "race", "region", "urban",
+  "health", "period12m", "chronic_count", "clinical_history",
+  "insurance", "usual_care", "cost_barrier"
+)
+
+clean$complete60 <- clean$sample60 &
+  complete.cases(clean[model_vars])
+```
+
+## 10. Final Validation and Export
+
+```{r validation}
+audit <- do.call(
+  rbind,
+  lapply(split(clean, clean$IMPNUM_A), function(x) {
+    with(x, c(
+      adults = nrow(x),
+      extended = sum(sample70),
+      main = sum(sample60),
+      events = sum(medication[sample60]),
+      imputed = sum(income_imputed[sample60]),
+      complete = sum(complete60),
+      complete_events = sum(medication[complete60])
+    ))
+  })
+)
+
+stopifnot(
+  all(audit[, "adults"] == nrow(adult)),
+  all(audit[, "events"] > 0)
+)
+
+print(audit)
+
+saveRDS(clean, "nhis25_clean.rds")
+```
