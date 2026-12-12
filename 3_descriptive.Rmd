@@ -1,0 +1,174 @@
+---
+title: "3_descriptive"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(survey)
+library(mitools)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE)
+clean <- readRDS("nhis25_clean.rds")
+imp <- split(clean, clean$IMPNUM_A)
+x <- imp[[1]]
+stopifnot(all(vapply(imp, function(z) identical(z$HHX, x$HHX), logical(1))))
+```
+
+<style>
+body {font: 16px/1.55 system-ui; max-width: 1120px; margin: auto; padding: 2rem; color: #18364a}
+h1,h2 {line-height: 1.2; color: #115466}
+table {border-collapse: collapse; width: 100%; font-size: 14px}
+th,td {padding: 7px; border-bottom: 1px solid #cfdfdf}
+th {background: #e5f1f2}
+tr:nth-child(even) {background: #f6fafa}
+img {max-width: 100%; width: 720px}
+</style>
+
+## Figure 1. Study population selection
+
+```{r flow, fig.width=7, fig.height=5, dpi=160}
+women <- with(x, SEX_A %in% 2 & age %in% 40:60)
+eligible <- women & x$eligible
+symptoms <- eligible & x$symptom %in% 1
+flow <- c("Sample adults" = nrow(x), "Women aged 40 to 60" = sum(women),
+          "Eligible for the menopause module" = sum(eligible),
+          "Reported symptoms in the past 12 months" = sum(symptoms),
+          "Valid medication response" = sum(x$sample60),
+          "Complete covariates for regression" = sum(x$complete60))
+excluded <- c("Outside age or sex criteria", "Outside module criteria",
+              "No symptoms or unknown", "Missing medication response",
+              "Missing covariates")
+fmt <- function(n) format(n, big.mark = ",", trim = TRUE)
+y <- rev(seq_along(flow))
+par(mar = rep(0, 4))
+plot.new()
+plot.window(c(0, 10), c(0.5, length(y) + 0.5))
+arrows(3, y[-length(y)] - .29, 3, y[-1] + .29, length = .06, col = "#446879")
+rect(0, y - .29, 6, y + .29, col = "#E5F1F2", border = NA)
+text(3, y, paste0(names(flow), "  (", fmt(flow), ")"), cex = .83, col = "#123C4B")
+text(6.15, y[-1] + .5, paste(excluded, fmt(-diff(flow)), sep = "\n"),
+     adj = 0, cex = .75, col = "#495E6B")
+```
+
+## Table 1. Characteristics and current prescription medication use
+
+```{r design}
+labels <- c(income = "Income relative to poverty threshold", education = "Education",
+            age = "Age (years)", race = "Race and ethnicity", region = "Region",
+            urban = "Urbanization", insurance = "Insurance", usual_care = "Usual source of care",
+            cost_barrier = "Cost barrier", period12m = "Period in past 12 months",
+            health = "Self-rated health", chronic_count = "Chronic conditions",
+            clinical_history = "Breast cancer, stroke or coronary heart disease")
+
+# Build the full survey design before restricting to the study domain.
+designs <- lapply(imp, function(z) {
+  des <- svydesign(~PPSU, strata = ~PSTRAT, weights = ~WTFA_A, nest = TRUE, data = z)
+  subset(des, sample60)
+})
+main <- designs[[1]]$variables
+```
+
+```{r estimates}
+# Direct proportions use Korn-Graubard intervals. Income uses Rubin pooling.
+estimate <- function(domains, formula) {
+  n <- vapply(domains, nrow, integer(1))
+  df <- min(vapply(domains, degf, numeric(1)))
+  if (length(domains) == 1) {
+    fit <- svyciprop(formula, domains[[1]], method = "beta")
+    p <- as.numeric(fit)
+    v <- as.numeric(vcov(fit))
+    ci <- as.numeric(confint(fit))
+  } else {
+    fits <- lapply(domains, function(d) svymean(formula, d))
+    pool <- MIcombine(fits, df.complete = df)
+    p <- as.numeric(coef(pool))
+    v <- as.numeric(vcov(pool))
+    ci <- p + c(-1, 1) * qt(.975, pool$df) * sqrt(v)
+  }
+  eff <- p * (1 - p) / v
+  width <- diff(ci)
+  suppress <- min(n, eff) < 30 || width >= .30 ||
+    (width > .05 && width > 1.3 * min(p, 1 - p))
+  data.frame(suppress, p, se = sqrt(v), lower = ci[1], upper = ci[2],
+             effective_n = eff, deff = mean(n) / eff, df)
+}
+
+count_range <- function(n) paste(unique(range(n)), collapse = "-")
+interval <- function(a) {
+  if (a$suppress) return("Suppressed")
+  sprintf("%.2f (%.2f, %.2f)", 100*a$p, 100*a$lower, 100*a$upper)
+}
+
+row_stats <- function(ds, label, category) {
+  members <- lapply(ds, function(d) subset(d, member == 1))
+  share <- estimate(ds, ~member)
+  use <- estimate(members, ~medication)
+  data.frame(variable = label, category,
+             n = count_range(sapply(members, nrow)),
+             events = count_range(sapply(members, function(d) sum(d$variables$medication))),
+             share = interval(share), use = interval(use), use)
+}
+
+# Only income varies across imputations. Exclude missing responses per variable.
+summarize_var <- function(key) {
+  ds <- if (key == "income") designs else designs[1]
+  ds <- lapply(ds, function(d) {
+    value <- d$variables[[key]]
+    if (key == "age") value <- cut(value, c(40,44,48,52,56,61), right = FALSE,
+                                   labels = c("40-43","44-47","48-51","52-55","56-60"))
+    if (key == "chronic_count") value <- cut(value, c(0,1,2,Inf), right = FALSE,
+                                              labels = c("0","1","2+"))
+    if (!is.factor(value)) value <- factor(value, 0:1, c("No","Yes"))
+    d$variables$category <- value
+    subset(d, !is.na(category))
+  })
+  categories <- levels(ds[[1]]$variables$category)
+  do.call(rbind, lapply(categories, function(level) {
+    groups <- lapply(ds, function(d) {
+      d$variables$member <- as.integer(d$variables$category == level)
+      d
+    })
+    row_stats(groups, labels[[key]], level)
+  }))
+}
+
+overall <- estimate(designs[1], ~medication)
+total <- data.frame(variable = "Overall", category = "All", n = as.character(nrow(main)),
+                    events = as.character(sum(main$medication)), share = "100.0",
+                    use = interval(overall), overall)
+results <- rbind(total, do.call(rbind, lapply(names(labels), summarize_var)))
+table1 <- results[c("variable", "category", "n", "events", "share", "use")]
+table1$variable[duplicated(table1$variable)] <- ""
+knitr::kable(table1, row.names = FALSE,
+             col.names = c("Characteristic","Group","n","Users","Share % (95% CI)","Use % (95% CI)"))
+```
+
+Counts are unweighted. Income counts show the range across imputations. Share uses valid responses within each characteristic. Use measures current prescription medication use for menopausal symptoms within each group. Both percentages use survey weights. NH denotes non-Hispanic.
+
+Suppressed estimates failed the NCHS sample size or interval width screen (Vital and Health Statistics, Series 2, No. 175). Direct estimates use Korn-Graubard intervals. Income estimates use Rubin's rules with Barnard-Rubin degrees of freedom. Chronic conditions include hypertension, diabetes, COPD and arthritis.
+
+## Table S3. Missing covariates in the descriptive sample
+
+```{r missing}
+missing_n <- colSums(is.na(main[names(labels)]))
+missing_table <- data.frame(Characteristic = unname(labels), Missing = unname(missing_n))
+missing_table <- rbind(missing_table, data.frame(Characteristic = "Any missing covariate",
+                                                Missing = sum(!main$complete60)))
+missing_table$Percent <- 100 * missing_table$Missing / nrow(main)
+knitr::kable(missing_table, digits = 2)
+```
+
+NHIS supplied imputed income for `r sum(main$income_imputed)` participants
+(`r round(100 * mean(main$income_imputed), 2)`%). The table reports income missingness after imputation.
+
+## Precision of medication use estimates
+
+```{r precision}
+precision <- results[c("variable","category","se","effective_n","deff","df")]
+precision$se <- 100 * precision$se
+precision$variable[duplicated(precision$variable)] <- ""
+knitr::kable(precision, digits = 2, row.names = FALSE,
+             col.names = c("Characteristic","Group","SE (pp)","Effective n","DEFF","Design df"))
+```
+
+Effective sample size equals p(1 − p) divided by the estimated variance. DEFF compares this variance with simple random sampling with replacement. Income rows use pooled total variance, mean group size and minimum design degrees of freedom across imputations. Their precision measures include imputation uncertainty.
+

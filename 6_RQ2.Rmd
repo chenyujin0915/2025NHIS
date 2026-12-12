@@ -1,0 +1,170 @@
+---
+title: "6_RQ2"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(survey)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE)
+clean <- readRDS("nhis25_clean.rds")
+demo <- c("age", "race", "region", "urban")
+need <- c("period12m", "health", "chronic_count", "clinical_history")
+access <- c("insurance", "usual_care", "cost_barrier")
+
+# The same people, survey design and nonincome fields are used throughout.
+fixed <- c("HHX", "WTFA_A", "PSTRAT", "PPSU", "complete60", "medication",
+           "education", demo, need, access)
+imp <- split(clean[c(fixed, "income")], clean$IMPNUM_A)
+x <- imp[[1]]
+stopifnot(!anyDuplicated(x$HHX), length(imp) > 1,
+          all(vapply(imp, function(z) all(mapply(identical, z[fixed], x[fixed])), logical(1))))
+full <- svydesign(~PPSU, strata = ~PSTRAT, weights = ~WTFA_A, nest = TRUE, data = x)
+df_design <- degf(subset(full, complete60))
+jk <- subset(as.svrepdesign(full, type = "JKn", mse = TRUE), complete60)
+a <- jk$variables
+a$usual_care <- factor(a$usual_care, 0:1, c("No", "Yes"))
+a$cost_barrier <- factor(a$cost_barrier, 0:1, c("No", "Yes"))
+groups <- lapply(a[access], levels)
+key <- rep(access, lengths(groups))
+ref <- match(key, key)
+other <- which(duplicated(key))
+```
+
+```{r standardization, include=FALSE}
+# Estimate all three sets of predictive margins from one additive logistic fit.
+estimate <- function(ses) {
+  z <- a
+  z$ses <- ses
+  rhs <- c("ses", demo, need, access)
+  coding <- setNames(rep(list("contr.treatment"), length(access)), access)
+  X <- model.matrix(reformulate(rhs), z, contrasts.arg = coding)
+  stopifnot(nrow(X) == nrow(a))
+  columns <- lapply(match(access, rhs), function(j) which(attr(X, "assign") == j))
+
+  fit <- function(w, start = NULL) {
+    f <- glm.fit(X, a$medication, weights = w/mean(w), family = quasibinomial(), start = start)
+    stopifnot(f$converged, f$rank == ncol(X), all(is.finite(f$coefficients)))
+    f$coefficients
+  }
+  initial <- fit(jk$pweights)
+  withReplicates(jk, function(w, data) {
+    b <- if (identical(w, jk$pweights)) initial else fit(w, initial)
+    eta <- drop(X %*% b)
+    # Replace one access term at a time and retain the observed values of the others.
+    p <- unlist(lapply(columns, function(j) {
+      base <- eta - drop(X[,j,drop=FALSE] %*% b[j])
+      colSums(w * plogis(outer(base, c(0, b[j]), "+"))) / sum(w)
+    }), use.names = FALSE)
+    stopifnot(all(p > 0 & p < 1))
+    c(p, p[other] - p[ref[other]], log(p[other] / p[ref[other]]))
+  })
+}
+```
+
+```{r inference, include=FALSE}
+# Rubin covariance, Barnard-Rubin scalar intervals and D1 for insurance.
+summarize_fits <- function(fits) {
+  m <- length(fits)
+  Q <- do.call(rbind, lapply(fits, coef))
+  q <- colMeans(Q)
+  U <- Reduce("+", lapply(fits, vcov)) / m
+  B <- if (m > 1) (1 + 1/m) * var(Q) else 0 * U
+  v <- diag(U + B)
+  df <- df_design
+  if (m > 1) {
+    lambda <- diag(B) / v
+    observed <- df_design * (df_design + 1)/(df_design + 3) * (1 - lambda)
+    df <- 1 / (lambda^2/(m-1) + 1/observed)
+  }
+  # Logit limits keep prevalence intervals within 0 and 1.
+  half <- qt(.975, df) * sqrt(v)
+  rate <- seq_along(key)
+  pd <- length(rate) + seq_along(other)
+  pr <- pd + length(other)
+  p <- q[rate]
+  h <- half[rate] / (p * (1-p))
+  ci <- cbind(q, q-half, q+half)
+  ci[rate,] <- cbind(p, plogis(qlogis(p)-h), plogis(qlogis(p)+h))
+
+  j <- pd[key[other] == "insurance"]
+  k <- length(j)
+  r <- sum(diag(solve(U[j,j], B[j,j]))) / k
+  Fstat <- drop(crossprod(q[j], solve(U[j,j], q[j]))) / (k * (1+r))
+  df2 <- df_design
+  if (m > 1) {
+    t <- k * (m-1)
+    stopifnot(t > 4)
+    df2 <- 4 + (t-4) * (1 + (1-2/t)/r)^2
+  }
+  list(rate = 100*ci[rate,], pd = 100*ci[pd,], pr = exp(ci[pr,]),
+       test = data.frame(F = Fstat, df1 = k, df2 = df2,
+                         p = pf(Fstat, k, df2, lower.tail = FALSE)))
+}
+
+income_fits <- lapply(imp, function(z) estimate(z$income[z$complete60]))
+results <- list(Income = summarize_fits(income_fits),
+                Education = summarize_fits(list(estimate(a$education))))
+```
+
+<style>
+body {font:16px/1.55 system-ui;max-width:1120px;margin:auto;padding:2rem;color:#18354b}
+h1,h2,h3 {color:#143d53;line-height:1.25}
+h2,h3 {margin-top:1.6em}
+table {border-collapse:collapse;width:100%;font-size:14px}
+th,td {padding:9px 6px;border-bottom:1px solid #d2e0e4}
+th {background:#e5f1f2;color:#153d48}
+tbody tr:nth-child(4) td,tbody tr:nth-child(6) td {border-top:2px solid #92aeb9}
+</style>
+
+## Table 3. Healthcare access and current prescription medication use for menopausal symptoms
+
+NHIS 2025. Women aged 40 to 60 with symptoms in the past 12 months and complete covariates. The analysis includes `r format(nrow(a), big.mark=",")` women and `r sum(a$medication)` current users.
+
+```{r table3, results='asis'}
+interval <- function(z) sprintf("%.2f (%.2f, %.2f)", z[,1], z[,2], z[,3])
+contrast <- function(z) {
+  out <- rep("Reference", length(key))
+  out[other] <- interval(z)
+  out
+}
+labels <- c(insurance = "Insurance", usual_care = "Usual source of care",
+            cost_barrier = "Cost barrier")
+counts <- do.call(rbind, lapply(a[access], function(v) {
+  t <- table(v, a$medication)
+  data.frame(n = rowSums(t), users = t[,"1"])
+}))
+titles <- c(Income = "A. Income-adjusted model", Education = "B. Education-adjusted model")
+for (model in names(results)) {
+  z <- results[[model]]
+  tab <- data.frame(Measure = ifelse(duplicated(key), "", labels[key]),
+                    Group = unlist(groups, use.names = FALSE), counts,
+                    Use = interval(z$rate), PD = contrast(z$pd), PR = contrast(z$pr))
+  cat("\n\n### ", titles[[model]], "\n\n", sep = "")
+  print(knitr::kable(tab, row.names = FALSE, align = "llrrrrr",
+    col.names = c("Measure", "Group", "n", "Users", "Use, % (95% CI)",
+                  "PD, pp (95% CI)", "PR (95% CI)")))
+  cat("\n\n")
+}
+```
+
+Counts are unweighted. Use is the standardized prevalence. PD is the prevalence difference in percentage points and PR is the prevalence ratio, each relative to the indicated reference group. Public/other combines public and other insurance. A cost barrier means delayed or forgone medical care due to cost in the past 12 months.
+
+### Joint test of equal prevalence across insurance groups
+
+```{r joint-test}
+tests <- data.frame(Adjustment = names(results), do.call(rbind, lapply(results, "[[", "test")))
+tests$p <- format.pval(tests$p, digits = 3, eps = .001)
+knitr::kable(tests, row.names = FALSE, digits = 2,
+             col.names = c("Adjustment", "F", "Numerator df", "Denominator df", "P"))
+```
+
+### Estimation
+
+Both models include insurance, usual source of care, cost barriers, age, race and ethnicity, region, urbanization, menstrual history, self-rated health, chronic disease count and clinical history. Panel A additionally adjusts for family income. Panel B substitutes education for income.
+
+Each margin sets one access measure to the specified level for all participants and averages predictions over the weighted sample, retaining each participant's other observed characteristics. Counts describe the observed groups. The intervals refer to model-based estimates.
+
+The stratified jackknife (JKn) uses `r ncol(jk$repweights)` replicate weights constructed before domain selection. Each replicate refits the model and recomputes the weighted margins and paired contrasts. Prevalence limits use the logit scale with delta-method standard errors. PD uses the absolute scale and PR uses the log scale.
+
+Panel A combines `r length(income_fits)` imputations using Rubin's rules and Barnard-Rubin degrees of freedom for scalar intervals. The insurance test jointly evaluates both PDs using the large-sample D1 test in Panel A and a design-based Wald F test in Panel B. The complete-data reference uses `r df_design` design degrees of freedom.
+

@@ -1,0 +1,274 @@
+---
+title: "4_diagnosis"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(survey)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE)
+show_table <- function(x, digits = 2) knitr::kable(x, digits = digits, row.names = FALSE)
+span <- function(x) paste(unique(range(x)), collapse = " to ")
+clean <- readRDS("nhis25_clean.rds")
+demo <- c("age", "race", "region", "urban")
+need <- c("period12m", "health", "chronic_count", "clinical_history")
+access <- c("insurance", "usual_care", "cost_barrier")
+adjust <- list(M0 = NULL, M1 = demo, M2 = c(demo, need), M3 = c(demo, need, access))
+
+# Check invariance before computing shared diagnostics once.
+fixed <- c("HHX","PPSU","PSTRAT","WTFA_A","complete60","medication","education",adjust$M3)
+imp <- split(clean[c(fixed, "income")], clean$IMPNUM_A)
+x <- imp[[1]]
+stopifnot(!anyDuplicated(x$HHX), all(is.finite(x$WTFA_A) & x$WTFA_A > 0),
+          all(vapply(imp, function(z) all(mapply(identical, z[fixed], x[fixed])), logical(1))))
+full <- svydesign(~PPSU, strata = ~PSTRAT, weights = ~WTFA_A, nest = TRUE, data = x)
+domain <- subset(full, complete60)
+a <- domain$variables
+w <- weights(domain)
+designs <- lapply(imp, function(z) {
+  d <- domain
+  d$variables$income <- z$income[z$complete60]
+  stopifnot(all(complete.cases(d$variables)))
+  d
+})
+m <- length(designs)
+```
+
+<style>
+body {font:16px/1.55 system-ui;max-width:1090px;margin:auto;padding:2rem;color:#173347}
+h1,h2 {color:#125968;line-height:1.2} h2 {margin-top:2em}
+table {border-collapse:collapse;width:100%;font-size:14px}
+th,td {padding:7px;border-bottom:1px solid #cddfe3}
+th {background:#e1f1f2} tr:nth-child(even) {background:#f6fafa}
+</style>
+
+The regression sample includes **`r nrow(a)` women** with **`r sum(a$medication)` current medication users**. Ranges describe variation across `r m` income imputations. Fixed characteristics and survey design variables were checked for equality across files. Counts refer to people within one imputation. Table S4 identifies sparse subgroups. Table S5 assesses survey precision. The final sections examine model stability, overlap and bootstrap sampling risk.
+
+## Table S4. Sparse cells in the regression sample
+
+```{r margins}
+# Chronic count is a linear term. Its levels are displayed for inspection.
+cells <- function(v, key) {
+  t <- table(v, factor(a$medication, 0:1))
+  data.frame(Variable = key, Level = rownames(t), N = rowSums(t),
+             Users = t[,2], Nonusers = t[,1])
+}
+fields <- c("education","race","region","urban",need,access)
+margins <- do.call(rbind, lapply(fields, function(k) cells(a[[k]], k)))
+show_table(margins)
+```
+
+Binary indicators use 1 for yes and 0 for no. Age enters the models in years. Chronic disease count ranges from 0 to 4. A zero event count at a single numeric value does not determine separation for a linear term.
+
+### Income by healthcare access
+
+```{r cross}
+cross <- function(d, k) {
+  z <- d$variables
+  t <- table(z$income, z[[k]], factor(z$medication, 0:1))
+  grid <- expand.grid(Income = dimnames(t)[[1]], Level = dimnames(t)[[2]])
+  data.frame(Measure = k, grid, N = c(t[,,1] + t[,,2]), Users = c(t[,,2]))
+}
+crossings <- do.call(rbind, lapply(access, function(k) {
+  rows <- lapply(designs, cross, k = k)
+  counts <- sapply(rows, function(r) r$N)
+  users <- sapply(rows, function(r) r$Users)
+  data.frame(rows[[1]][1:3], N = apply(counts, 1, span), Users = apply(users, 1, span),
+             Empty = rowSums(counts == 0), Zero_users = rowSums(counts > 0 & users == 0))
+}))
+show_table(crossings)
+```
+
+Empty counts imputations with no respondents in the cell. Zero_users counts populated cells with no medication users.
+
+## Table S5. Survey design and precision
+
+```{r design}
+psus <- function(z) table(unique(z[c("PSTRAT","PPSU")])$PSTRAT)
+structure_row <- function(d) {
+  nh <- psus(d$variables)
+  data.frame(N = nrow(d), Strata = length(nh), PSUs = sum(nh),
+             Singleton_strata = sum(nh == 1), Design_df = degf(d))
+}
+show_table(data.frame(Sample = c("All adults","Regression domain"),
+                      rbind(structure_row(full), structure_row(domain))))
+show_table(as.data.frame(t(quantile(w, c(0, .01, .25, .5, .75, .99, 1)))), 0)
+rate <- svymean(~medication, domain)
+p <- as.numeric(coef(rate))
+v <- as.numeric(vcov(rate))
+eff <- p * (1-p) / v
+show_table(data.frame(Weight_CV = sd(w)/mean(w), Max_over_mean = max(w)/mean(w),
+                      Kish_n = sum(w)^2/sum(w^2), Use_pct = 100*p, SE_pp = 100*sqrt(v),
+                      DEFF = nrow(a)/eff, Effective_n = eff))
+```
+
+Kish n reflects unequal weights. The outcome-specific effective sample size uses the Taylor variance of medication prevalence, with simple random sampling with replacement as the reference. Design degrees of freedom count represented PSUs minus represented strata.
+
+## Model stability and collinearity
+
+```{r model-checks}
+# Signed margins must be nonnegative with at least one strictly positive.
+separation <- function(X, y) {
+  Z <- X * (2*y - 1)
+  A <- rbind(Z, colSums(Z))
+  feasible <- function(bound) {
+    fit <- lpSolve::lp("min", rep(1, 2*ncol(X)), cbind(A, -A),
+                       rep(">=", nrow(A)), c(rep(bound, nrow(Z)), 1))
+    stopifnot(fit$status %in% c(0, 2))
+    fit$status == 0
+  }
+  if (!feasible(0)) return("None")
+  if (feasible(1)) "Complete" else "Quasi"
+}
+
+# Term-level GVIF from the survey-weighted predictor correlation matrix.
+gvif <- function(X, terms) {
+  R <- cov.wt(X[,-1,drop=FALSE], wt = w, cor = TRUE)$cor
+  idx <- attr(X, "assign")[-1]
+  values <- sapply(seq_along(terms), function(j) {
+    keep <- idx == j
+    ratio <- det(R[keep,keep,drop=FALSE]) * det(R[!keep,!keep,drop=FALSE]) / det(R)
+    ratio^(1/(2*sum(keep)))
+  })
+  setNames(values, terms)
+}
+
+check_fit <- function(d, exposure, model) {
+  rhs <- c(exposure, adjust[[model]])
+  fit <- svyglm(reformulate(rhs, "medication"), d, family = quasibinomial())
+  X <- model.matrix(fit)
+  b <- coef(fit)
+  se <- sqrt(diag(vcov(fit)))
+  stats <- data.frame(Slopes = ncol(X)-1, Full_rank = fit$rank == ncol(X),
+                      Converged = fit$converged, Finite = all(is.finite(c(b,se))),
+                      Separation = separation(X, fit$y), Max_SE = max(se[-1]))
+  if (model != "M3") return(list(stats = stats))
+  list(stats = stats, inflation = gvif(X, rhs),
+       insurance = data.frame(Term = names(b), Beta = b, SE = se)[grepl("^insurance",names(b)),])
+}
+# Education models contain no imputed fields.
+runs <- list(income = designs, education = designs[1])
+checks <- list()
+full_fits <- list()
+for (e in names(runs)) {
+  for (k in names(adjust)) {
+    fits <- lapply(runs[[e]], check_fit, exposure = e, model = k)
+    if (k == "M3") full_fits[[e]] <- fits
+    s <- do.call(rbind, lapply(fits, "[[", "stats"))
+    checks[[paste(e,k)]] <- data.frame(
+      Exposure = e, Model = k, Fits = nrow(s), Slopes = max(s$Slopes),
+      Rank_loss = sum(!s$Full_rank), Failed = sum(!s$Converged),
+      Nonfinite = sum(!s$Finite), Complete = sum(s$Separation=="Complete"),
+      Quasi = sum(s$Separation=="Quasi"), Max_SE = max(s$Max_SE))
+  }
+}
+summaries <- do.call(rbind, checks)
+show_table(summaries, 3)
+```
+
+M0 includes the socioeconomic exposure. M1 adds age, race and ethnicity, region and urbanization. M2 adds menstrual history, self-rated health, chronic disease count and clinical history. M3 adds all three access measures. Income and education enter separate models.
+
+Rank loss, nonconvergence, nonfinite estimates, complete separation and quasi-separation are counts of affected fits. Max SE is the largest design-based standard error among slopes. Linear programming checks the existence of separating directions. All observations have positive weights. Education models use identical data across imputations, so each is fitted once.
+
+### Full-model diagnostics by term
+
+```{r terms}
+inflation <- do.call(rbind, lapply(names(full_fits), function(e) {
+  g <- sapply(full_fits[[e]], "[[", "inflation")
+  data.frame(Exposure = e, Term = rownames(g), Min = apply(g,1,min), Max = apply(g,1,max))
+}))
+show_table(inflation, 3)
+```
+
+The adjusted generalized variance inflation factor is GVIF raised to 1/(2 × term df). This measures dependence among weighted predictors and accounts for the number of columns representing each factor.
+
+The maximum adjusted GVIF across both full-model specifications is **`r round(max(inflation$Max), 3)`**.
+
+### Insurance coefficient stability
+
+```{r insurance}
+insurance_check <- do.call(rbind, lapply(names(full_fits), function(e) {
+  z <- do.call(rbind, lapply(full_fits[[e]], "[[", "insurance"))
+  do.call(rbind, lapply(split(z, z$Term), function(r)
+    data.frame(Exposure = e, Term = r$Term[1], Min_beta = min(r$Beta),
+               Max_beta = max(r$Beta), Min_SE = min(r$SE), Max_SE = max(r$SE))))
+}))
+show_table(insurance_check, 3)
+```
+
+Coefficients are log odds contrasts with private insurance. Ranges summarize numerical stability across imputations. Formal pooled comparisons belong to the main analysis.
+
+## RQ3. Support for high and low income comparisons
+
+### Joint access patterns
+
+```{r patterns}
+income_levels <- levels(a$income)
+ends <- income_levels[c(1, length(income_levels))]
+pattern <- interaction(a[access], sep = " / ", drop = TRUE)
+mass <- as.numeric(tapply(w, pattern, sum)) / sum(w)
+support <- lapply(designs, function(d) table(pattern, d$variables$income)[,ends])
+patterns <- data.frame(Pattern = levels(pattern), Target_pct = 100*mass)
+for (k in ends) {
+  counts <- sapply(support, function(t) t[,k])
+  patterns[[k]] <- apply(counts, 1, span)
+}
+absent <- sapply(support, function(t) sum(mass[rowSums(t == 0) > 0]))
+show_table(patterns)
+```
+
+Each row shows insurance / usual care / cost barrier. Target share uses the full regression domain, including middle income. The weighted percentage in patterns absent from either comparison group is **`r span(round(100*absent, 2))`%** across imputations.
+
+### Conditional overlap
+
+```{r overlap}
+# Fit in the two comparison groups and score the entire standardization target.
+overlap <- function(d, terms) {
+  z <- d$variables
+  pair <- subset(d, income %in% ends)
+  pair$variables$high <- as.integer(pair$variables$income == ends[2])
+  fit <- svyglm(reformulate(terms,"high"), pair, family = quasibinomial())
+  stopifnot(fit$converged, all(is.finite(coef(fit))))
+  score <- as.numeric(predict(fit, newdata = z, type = "response", se.fit = FALSE))
+  ranges <- sapply(ends, function(k) range(score[z$income == k]))
+  lo <- max(ranges[1,])
+  hi <- min(ranges[2,])
+  pct <- function(flag) 100 * weighted.mean(flag, w)
+  c(Lower = lo, Upper = hi, Outside_pct = pct(score < lo | score > hi),
+    Tail_pct = pct(score < .05 | score > .95))
+}
+overlap_stats <- do.call(rbind, lapply(c("M2","M3"), function(k) {
+  r <- sapply(designs, overlap, terms = adjust[[k]])
+  data.frame(Model = k, Metric = rownames(r), Min = apply(r,1,min),
+             Median = apply(r,1,median), Max = apply(r,1,max))
+}))
+show_table(overlap_stats, 3)
+```
+
+The score estimates the probability of high income among the two comparison groups. Lower and Upper are the bounds of their overlapping observed score ranges. Outside_pct measures the weighted share of the full target outside those bounds. Tail_pct uses exploratory cutoffs of 0.05 and 0.95. These diagnostics describe extrapolation. All participants retain their original weights.
+
+The median share with extreme scores changes from **`r round(overlap_stats$Median[overlap_stats$Metric=="Tail_pct"][1],1)`%** in M2 to **`r round(overlap_stats$Median[overlap_stats$Metric=="Tail_pct"][2],1)`%** in M3. Sparse support near the tails makes predictions for those profiles more dependent on the fitted model.
+
+## Bootstrap planning for the insurance term
+
+```{r bootstrap-risk}
+# Probability of missing all event PSUs under stratified Rao-Wu resampling.
+nh <- psus(x)
+risk <- do.call(rbind, lapply(levels(a$insurance), function(k) {
+  users <- subset(a, insurance == k & medication == 1)
+  hits <- unique(users[c("PSTRAT","PPSU")])
+  h <- table(factor(hits$PSTRAT, levels = names(nh)))
+  prob <- prod((1 - as.numeric(h)/as.numeric(nh))^(as.numeric(nh)-1))
+  data.frame(Insurance = k, Users = nrow(users), Event_PSUs = nrow(hits),
+             Event_strata = length(unique(hits$PSTRAT)), Omission_pct = 100*prob)
+}))
+show_table(risk, 3)
+```
+
+Omission_pct gives the probability of drawing no PSU containing a medication user from the indicated insurance group. The calculation assumes independent draws with replacement of n − 1 PSUs from each full stratum of size n. This is a design-specific probability, separate from an observed model failure rate.
+
+For uninsured women, the expected number of replicates with zero users per 500 draws is **`r round(5 * risk$Omission_pct[risk$Insurance=="Uninsured"])`**. Retaining uninsured nonusers in such a draw creates a separating direction for the uninsured indicator. Check replicate fits before pooling the paired M2 and M3 differences.
+
+### Method references
+
+[Separation detection by linear programming](https://search.r-project.org/CRAN/refmans/detectseparation/html/detect_separation.html) · [Survey bootstrap sampling](https://cran.r-project.org/web/packages/survey/refman/survey.html#subbootweights)
+

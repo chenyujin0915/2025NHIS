@@ -1,0 +1,270 @@
+---
+title: "8_sensitivity"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(survey)
+options(contrasts = c("contr.treatment", "contr.poly"))
+knitr::opts_chunk$set(echo = FALSE, error = FALSE)
+clean <- readRDS("nhis25_clean.rds")
+demo <- c("age", "race", "region", "urban")
+need <- c("period12m", "health", "chronic_count", "clinical_history")
+access <- c("insurance", "usual_care", "cost_barrier")
+fixed <- c("HHX", "PSTRAT", "PPSU", "WTFA_A", "complete60", "medication",
+           demo, need, access, "education", "usual_non_er")
+imp <- split(clean[c(fixed, "income")], clean$IMPNUM_A)
+x <- imp[[1]]
+stopifnot(!anyDuplicated(x$HHX), length(imp) > 1,
+          all(vapply(imp, function(z) all(mapply(identical, z[fixed], x[fixed])), logical(1))))
+full <- svydesign(~PPSU, strata = ~PSTRAT, weights = ~WTFA_A, nest = TRUE, data = x)
+domain <- subset(full, complete60)
+df_design <- degf(domain)
+jk <- subset(as.svrepdesign(full, type = "JKn", mse = TRUE), complete60)
+a <- domain$variables
+stopifnot(all(complete.cases(a)), identical(a$HHX, jk$variables$HHX))
+insured <- a$insurance != "Uninsured"
+w0 <- weights(domain)
+base <- c("income", demo, need)
+```
+
+```{r model-functions, include=FALSE}
+# Prepare each additive logistic model once per imputation.
+prepare <- function(z, rhs) {
+  X <- model.matrix(reformulate(rhs), z)
+  fit <- function(w, start = NULL) {
+    f <- glm.fit(X, z$medication, weights = w/mean(w), family = quasibinomial(), start = start)
+    stopifnot(f$converged, f$rank == ncol(X), all(is.finite(f$coefficients)))
+    f$coefficients
+  }
+  list(X = X, rhs = rhs, fit = fit, initial = fit(z$WTFA_A), weights = z$WTFA_A)
+}
+
+# The first level is the reference. Compare the last level with the first.
+predictors <- function(model, term, b) {
+  X <- model$X
+  j <- which(attr(X, "assign") == match(term, model$rhs))
+  eta <- drop(X %*% b - X[,j,drop=FALSE] %*% b[j])
+  cbind(low = plogis(eta), high = plogis(eta + tail(b[j], 1)))
+}
+
+refit <- function(model, w) {
+  if (identical(w, model$weights)) model$initial else model$fit(w, model$initial)
+}
+
+contrast <- function(p, w) {
+  rates <- drop(crossprod(w, p)) / sum(w)
+  unname(c(rates[2] - rates[1], log(rates[2] / rates[1])))
+}
+
+# Joint Taylor linearization includes the fitted coefficients and target distribution.
+linear_gap <- function(model, z) {
+  X <- model$X
+  b <- model$initial
+  mu <- plogis(drop(X %*% b))
+  w <- w0 / sum(w0)
+  info <- crossprod(X, X * (w * mu * (1-mu)))
+  score <- X * (z$medication - mu)
+  influence <- function(level) {
+    new <- z
+    new$income[] <- level
+    M <- model.matrix(reformulate(model$rhs), new)
+    p <- plogis(drop(M %*% b))
+    gradient <- colSums(M * (w*p*(1-p)))
+    p + drop(score %*% solve(info, gradient))
+  }
+  lev <- levels(z$income)
+  influence(tail(lev, 1)) - influence(lev[1])
+}
+```
+
+```{r scenarios, include=FALSE}
+run_one <- function(data) {
+  z <- a
+  z$income <- data$income[data$complete60]
+  stopifnot(!anyNA(z$income))
+  common <- c(base, access)
+  age_curve <- replace(base, base == "age", "splines::ns(age, df = 3)")
+  pair <- function(d, rhs) list(prepare(d, rhs), prepare(d, c(rhs, access)))
+  main <- pair(z, base)
+  joint <- pair(z, c(base, "education"))
+  curve <- pair(z, age_curve)
+  covered <- pair(droplevels(z[insured,]), base)
+  strict <- prepare(z, replace(common, common == "usual_care", "usual_non_er"))
+
+  # Hold the overlap target fixed across paired replicates within each imputation.
+  lev <- levels(z$income)
+  ends <- z$income %in% c(lev[1], tail(lev, 1))
+  z$high <- as.integer(z$income == tail(lev, 1))
+  ps <- glm(reformulate(c(demo, need, access), "high"), data = z, subset = ends,
+            weights = WTFA_A/mean(WTFA_A), family = quasibinomial())
+  score <- predict(ps, newdata = z, type = "response")
+  keep <- score >= .05 & score <= .95
+  stopifnot(ps$converged, all(is.finite(score)), any(keep))
+
+  # Reuse main predictions for the restricted target and M2 for the stricter definition.
+  calc <- function(w, data) {
+    margins <- function(pair, weights) {
+      b2 <- refit(pair[[1]], weights)
+      b3 <- refit(pair[[2]], weights)
+      list(m2 = predictors(pair[[1]], "income", b2),
+           m3 = predictors(pair[[2]], "income", b3),
+           care = predictors(pair[[2]], "usual_care", b3), b2 = b2)
+    }
+    measures <- function(p, weights) {
+      before <- weighted.mean(p$m2[,2] - p$m2[,1], weights)
+      after <- contrast(p$m3, weights)
+      care <- contrast(p$care, weights)
+      c(M2 = before, M3 = after[1], change = before-after[1],
+        logPR = after[2], care = care[1], care_logPR = care[2])
+    }
+    original <- margins(main, w)
+    mutual <- margins(joint, w)
+    b <- refit(strict, w)
+    alt <- list(m2 = original$m2, m3 = predictors(strict, "income", b),
+                care = predictors(strict, "usual_non_er", b))
+    edu <- predictors(joint[[1]], "education", mutual$b2)
+    stats <- cbind(
+      Main = measures(original, w), Mutual = measures(mutual, w),
+      Age = measures(margins(curve, w), w), Care = measures(alt, w),
+      Insured = measures(margins(covered, w[insured]), w[insured]),
+          Overlap = measures(original, w*keep))
+    c(as.vector(stats), education = weighted.mean(edu[,2] - edu[,1], w))
+  }
+  estimates <- withReplicates(jk, calc)
+  lin2 <- linear_gap(main[[1]], z)
+  lin3 <- linear_gap(main[[2]], z)
+  taylor <- svymean(~lin2 + lin3 + I(lin2-lin3), update(domain, lin2 = lin2, lin3 = lin3))
+  list(jk = estimates, taylor = taylor, kept = sum(keep), share = weighted.mean(keep,w0))
+}
+
+workers <- if (.Platform$OS.type == "windows") 1L else getOption("mc.cores", 2L)
+runs <- parallel::mclapply(imp, run_one, mc.cores = min(workers, length(imp)))
+stopifnot(all(vapply(runs, function(r) is.list(r) && !is.null(r$jk), logical(1))))
+```
+
+```{r inference, include=FALSE}
+# Rubin's rules and Barnard-Rubin degrees of freedom for each contrast.
+pool <- function(method, df) {
+  fits <- lapply(runs, "[[", method)
+  Q <- do.call(rbind, lapply(fits, coef))
+  U <- rowMeans(sapply(fits, function(f) diag(vcov(f))))
+  m <- nrow(Q)
+  B <- (1+1/m)*apply(Q, 2, var)
+  total <- U+B
+  lambda <- B/total
+  observed <- df*(df+1)/(df+3)*(1-lambda)
+  df <- 1/(lambda^2/(m-1) + 1/observed)
+  q <- colMeans(Q)
+  half <- qt(.975, df)*sqrt(total)
+  cbind(estimate = q, lower = q-half, upper = q+half)
+}
+spec <- c(Main = "Main analysis", Mutual = "Mutual adjustment", Age = "Nonlinear age",
+          Care = "Stricter care definition", Insured = "Insured only", Overlap = "Restricted target")
+measures <- c("M2", "M3", "change", "logPR", "care", "care_logPR")
+idx <- matrix(seq_len(length(spec)*length(measures)), nrow = length(measures),
+              dimnames = list(measures, names(spec)))
+df <- rep(df_design, length(coef(runs[[1]]$jk)))
+df[idx[,"Insured"]] <- degf(subset(domain, insurance != "Uninsured"))
+ci <- pool("jk", df)
+taylor <- 100*pool("taylor", df_design)
+get_ci <- function(key) {
+  z <- ci[idx[key,],]
+  if (key %in% c("logPR", "care_logPR")) exp(z) else 100*z
+}
+```
+
+<style>
+body {font:16px/1.5 system-ui;max-width:1160px;margin:auto;padding:2rem;color:#19364b}
+h1,h2 {color:#123e55;line-height:1.25} h2 {margin-top:1.8em}
+table {border-collapse:collapse;width:100%;font-size:14px}
+th,td {padding:9px 7px;border-bottom:1px solid #d2e0e4}
+th {background:#e5f1f2;color:#153d48}
+tr:nth-child(even) {background:#f7fafb}
+img {max-width:100%;height:auto}
+</style>
+
+## Table S7. Income differences in current prescription medication use
+
+Women aged 40 to 60 with menopausal symptoms, NHIS 2025. The contrast compares family incomes of at least 400% with incomes below 200% of the poverty threshold. Estimates in parentheses are 95% confidence intervals.
+
+```{r income}
+fmt <- function(z, digits = 2) {
+  f <- paste0("%.", digits, "f")
+  sprintf(paste0(f, " (", f, ", ", f, ")"), z[,1], z[,2], z[,3])
+}
+N <- rep(nrow(a), length(spec))
+N[names(spec) == "Insured"] <- sum(insured)
+kept <- range(sapply(runs, "[[", "kept"))
+share <- range(sapply(runs, "[[", "share"))
+tab <- data.frame(Analysis = unname(spec), Target = as.character(N))
+tab$Target[names(spec) == "Overlap"] <- paste(kept, collapse = " to ")
+knitr::kable(data.frame(tab, M2 = fmt(get_ci("M2")), M3 = fmt(get_ci("M3")),
+                        Change = fmt(get_ci("change"), 3), PR = fmt(get_ci("logPR"))),
+             row.names = FALSE, col.names = c("Analysis", "Target n", "M2 gap (pp)",
+                                             "M3 gap (pp)", "M2 minus M3 (pp)", "M3 PR"))
+```
+
+M2 standardizes for age, race and ethnicity, region, urbanization, menstrual history, self-rated health, chronic condition count and clinical history. M3 adds insurance, usual source of care and cost barriers. Gaps are high minus low prevalence in percentage points (pp). PR is the high-to-low prevalence ratio. A positive change indicates a smaller gap under M3.
+
+For the reciprocal education comparison, the M2 gap between a bachelor's degree or higher and high school or less, additionally standardized for income, is `r fmt(100*ci["education",,drop=FALSE])` pp.
+
+## Table S8. Usual source of care and medication use
+
+```{r care}
+knitr::kable(data.frame(tab, PD = fmt(get_ci("care")), PR = fmt(get_ci("care_logPR"))),
+             row.names = FALSE, col.names = c("Analysis", "Target n", "PD (pp)", "PR"))
+```
+
+Both contrasts compare women with a usual source of care to women without one. Each estimate uses M3 and averages predictions over the indicated survey-weighted target.
+
+## Table S9. Paired variance estimation
+
+```{r variance}
+jack <- 100*ci[idx[c("M2","M3","change"),"Main"],]
+knitr::kable(data.frame(Contrast = c("M2 gap", "M3 gap", "M2 minus M3"),
+                       JKn = fmt(jack, 4), Taylor = fmt(taylor, 4)), row.names = FALSE,
+             col.names = c("Contrast", "Stratified jackknife (pp)", "Taylor linearization (pp)"))
+```
+
+Each method retains the within-imputation covariance of M2 and M3. Taylor linearization includes the fitted coefficients and the weighted distribution used for standardization.
+
+## Figure S1. Standardized income gaps and paired changes
+
+```{r figure, include=FALSE}
+png("Figure_S1_Sensitivity.png", width = 11, height = 4.8, units = "in", res = 320)
+par(mfrow = c(1,2), oma = c(1,12,0,0), mar = c(2.7,.8,3,1.4), family = "sans")
+y <- rev(seq_along(spec))
+panel <- function(key, heading, color, labels = FALSE) {
+  z <- get_ci(key)
+  ticks <- pretty(range(z, 0), n = 5)
+  plot(NA, xlim = range(ticks), ylim = range(y)+c(-.5,.5), axes = FALSE,
+       xlab = "", ylab = "", main = heading, col.main = "#17384e", cex.main = 1.05)
+  abline(v = ticks, col = "#dbe4e8")
+  abline(v = 0, lty = 2, col = "#465d70", lwd = 1.5)
+  abline(h = max(y)-.5, col = "#b2c3ca")
+  segments(z[,2], y, z[,3], y, col = color, lwd = 2.3)
+  points(z[,1], y, col = color, pch = 16, cex = 1.35)
+  axis(1, at = ticks, tick = FALSE, line = -.4)
+  if (labels) axis(2, at = y, labels = spec, las = 1, tick = FALSE, cex.axis = .88)
+}
+panel("M3", "Remaining gap (M3)", "#00796F", TRUE)
+panel("change", "Change in gap (M2 minus M3)", "#A3541A")
+mtext("Percentage points", side = 1, outer = TRUE, line = -.35)
+invisible(dev.off())
+```
+
+![](Figure_S1_Sensitivity.png)
+
+Points are estimates. Horizontal lines represent 95% confidence intervals. The panels use different horizontal scales.
+
+## Specifications and inference
+
+1. Mutual adjustment adds education to both income models. The same M2 fit supplies the reciprocal education contrast.
+2. Nonlinear age replaces the linear age term with a three-degree-of-freedom natural cubic spline.
+3. The stricter definition excludes emergency rooms and responses indicating no single usual site. This reclassifies `r sum(a$usual_care != a$usual_non_er)` women.
+4. The insured analysis removes `r sum(!insured)` uninsured women, including `r sum(a$medication[!insured])` users, from model fitting and standardization.
+5. The restricted target retains participants with predicted high-income probabilities between 0.05 and 0.95. A survey-weighted model fitted in the high and low groups uses the M3 covariates and scores all three income groups. The target covers `r paste(round(100*share, 1), collapse = " to ")`% of weighted participants across imputations. Outcome models retain the full analysis sample. Intervals condition on the selected target within each imputation.
+
+Each specification changes one feature. The design uses `r ncol(jk$repweights)` stratified delete-one-PSU replicates constructed before domain selection. All models within a replicate use paired weights. Rubin's rules combine `r length(runs)` imputations with Barnard-Rubin degrees of freedom. Ratios use the log scale. Intervals are pointwise.
+

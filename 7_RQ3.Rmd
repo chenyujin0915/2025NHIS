@@ -1,0 +1,170 @@
+---
+title: "7_RQ3"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(survey)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE)
+clean <- readRDS("nhis25_clean.rds")
+demo <- c("age", "race", "region", "urban")
+need <- c("period12m", "health", "chronic_count", "clinical_history")
+access <- c("insurance", "usual_care", "cost_barrier")
+blocks <- list(M1 = demo, M2 = c(demo, need), M3 = c(demo, need, access))
+
+# Check respondent alignment before sharing the survey design across imputations.
+fixed <- c("HHX", "PSTRAT", "PPSU", "WTFA_A", "complete60", "medication", blocks$M3)
+imp <- split(clean[c(fixed, "income")], clean$IMPNUM_A)
+x <- imp[[1]]
+stopifnot(!anyDuplicated(x$HHX), length(imp) > 1,
+          all(vapply(imp, function(z) all(mapply(identical, z[fixed], x[fixed])), logical(1))))
+full <- svydesign(~PPSU, strata = ~PSTRAT, weights = ~WTFA_A, nest = TRUE, data = x)
+df_design <- degf(subset(full, complete60))
+jk <- subset(as.svrepdesign(full, type = "JKn", mse = TRUE), complete60)
+a <- jk$variables
+stopifnot(all(complete.cases(a)))
+covariates <- lapply(blocks, function(v) model.matrix(reformulate(v), a)[,-1,drop=FALSE])
+```
+
+```{r paired-margins, include=FALSE}
+fit_logit <- function(X, w, start = NULL) {
+  fit <- glm.fit(X, a$medication, weights = w/mean(w), family = quasibinomial(), start = start)
+  stopifnot(fit$converged, fit$rank == ncol(X), all(is.finite(fit$coefficients)))
+  fit$coefficients
+}
+
+paired <- function(z) {
+  income <- z$income[z$complete60]
+  stopifnot(!anyNA(income))
+  G <- model.matrix(~ income - 1)
+  k <- ncol(G)
+  X <- lapply(covariates, function(C) cbind(G, C))
+  initial <- lapply(X, fit_logit, w = jk$pweights)
+
+  withReplicates(jk, function(w, data) {
+    # M0 is saturated in income. Each adjusted model has one intercept per group.
+    crude <- drop(crossprod(G, w*a$medication) / crossprod(G, w))
+    margins <- sapply(names(X), function(model) {
+      b <- initial[[model]]
+      if (!identical(w, jk$pweights)) b <- fit_logit(X[[model]], w, b)
+      base <- drop(covariates[[model]] %*% b[-seq_len(k)])
+      colSums(w * plogis(outer(base, b[seq_len(k)], "+"))) / sum(w)
+    })
+    p <- cbind(M0 = crude, margins)
+    stopifnot(all(p > 0 & p < 1))
+    pd <- p[k,] - p[1,]
+    delta <- unname(pd["M2"] - pd["M3"])
+    share <- delta / unname(pd["M2"])
+    stopifnot(is.finite(share))
+    c(as.vector(rbind(p, pd, log(p[k,]/p[1,]))), delta = delta, share = share)
+  }, return.replicates = TRUE)
+}
+fits <- lapply(imp, paired)
+```
+
+```{r pooling, include=FALSE}
+# Pool paired changes and shares directly, retaining within-replicate covariance.
+m <- length(fits)
+Q <- do.call(rbind, lapply(fits, coef))
+U <- Reduce("+", lapply(fits, vcov)) / m
+B <- (1 + 1/m) * var(Q)
+V <- U + B
+lambda <- diag(B) / diag(V)
+observed <- df_design * (df_design + 1)/(df_design + 3) * (1-lambda)
+df <- 1 / (lambda^2/(m-1) + 1/observed)
+q <- colMeans(Q)
+half <- qt(.975, df) * sqrt(diag(V))
+ci <- cbind(estimate = q, lower = q-half, upper = q+half)
+
+models <- c("M0", names(blocks))
+n_group <- nlevels(a$income)
+idx <- matrix(seq_len((n_group+2)*length(models)), ncol = length(models),
+              dimnames = list(c(levels(a$income), "PD", "logPR"), models))
+gap <- 100 * ci[idx["PD",],]
+rownames(gap) <- models
+change <- 100 * ci[c("delta","share"),]
+rep_pd2 <- unlist(lapply(fits, function(f) f$replicates[,idx["PD","M2"]]))
+stable <- gap["M2","lower"] > 0 && min(rep_pd2) > 0 && all(Q[,idx["PD","M3"]] > 0)
+```
+
+<style>
+body {font:16px/1.55 system-ui; max-width:1100px; margin:auto; padding:2rem; color:#18354b}
+h1,h2,h3 {color:#153d54; line-height:1.25}
+h2,h3 {margin-top:1.5em}
+table {border-collapse:collapse; width:100%; font-size:14px}
+th,td {padding:9px 6px; border-bottom:1px solid #d2e0e4}
+th {background:#e5f1f2; color:#153d48}
+img {width:100%; height:auto}
+</style>
+
+## Table 4. Income differences in prescription medication use for menopausal symptoms
+
+NHIS 2025. Women aged 40 to 60 with symptoms in the past 12 months and complete covariates. The analysis includes `r format(nrow(a), big.mark=",")` women and `r sum(a$medication)` current users.
+
+### A. Prevalence and high versus low income contrasts
+
+```{r table4a}
+interval <- function(z) sprintf("%.2f (%.2f, %.2f)", z[,1], z[,2], z[,3])
+rates <- sapply(seq_len(n_group), function(j) interval(100 * ci[idx[j,],]))
+ratios <- exp(ci[idx["logPR",],])
+knitr::kable(cbind(models, rates, interval(gap), interval(ratios)), row.names = FALSE,
+             col.names = c("Model", levels(a$income), "PD (pp)", "PR"))
+```
+
+Income groups use the family poverty threshold. Group columns show current use in percent. PD is the high minus low prevalence difference in percentage points (pp). PR divides high by low prevalence. Parentheses show 95% confidence intervals.
+
+M0 gives crude survey-weighted estimates. M1 standardizes for age, race and ethnicity, region and urbanization. M2 adds menstrual history, self-rated health, chronic disease count and clinical history. M3 adds insurance type, usual source of care and cost barriers.
+
+### B. Paired change after standardizing healthcare access
+
+```{r table4b}
+metrics <- c("M2, Demographic and health standardization",
+             "M3, Additional access standardization",
+             "Change in gap (M2 minus M3)", "Change as a percentage of M2")
+values <- rbind(gap[c("M2","M3"),], change)
+keep <- c(TRUE, TRUE, TRUE, stable)
+terms_b <- c(idx["PD",c("M2","M3")], match(c("delta","share"),names(q)))
+p_b <- 2 * pt(-abs(q[terms_b]) / sqrt(diag(V)[terms_b]), df[terms_b])
+tab_b <- data.frame(Measure = metrics, Unit = c("pp","pp","pp","%"), values,
+                    P = ifelse(p_b < .001, "<0.001", sprintf("%.3f",p_b)))
+knitr::kable(tab_b[keep,], row.names = FALSE, digits = 3,
+             col.names = c("Measure","Unit","Estimate","Lower 95% CI","Upper 95% CI","P"))
+```
+
+## Figure 3. Income differences before and after healthcare access standardization
+
+```{r figure3, include=FALSE}
+z <- values[1:3,]
+y <- 3:1
+ticks <- pretty(range(0, z), n = 6)
+colors <- c("#355677", "#00796F", "#A3541A")
+png("Figure_3_RQ3.png", width = 10, height = 4.3, units = "in", res = 320)
+par(mar = c(3.5, 0.4, 0.5, 0.5), family = "sans", fg = "#19384F")
+limits <- range(ticks)
+width <- diff(limits)
+left <- limits[1] - .51*width
+right <- limits[2] + .51*width
+plot.new()
+plot.window(c(left,right), c(.45,4.05), xaxs = "i", yaxs = "i")
+segments(ticks, .55, ticks, 3.44, col = "#D6E1E6")
+segments(0, .55, 0, 3.44, col = "#557285", lty = 2, lwd = 1.5)
+segments(left, 1.5, right, 1.5, col = "#D6E1E6")
+segments(z[,2], y, z[,3], y, col = colors, lwd = 2.5)
+points(z[,1], y, pch = c(16,16,18), col = colors, cex = 1.55)
+text(left, 3.8, "Comparison", adj = 0, font = 2)
+text(right, 3.8, "Estimate (95% CI)", adj = 1, font = 2)
+text(left, y, c("Before (M2)", "After (M3)", "Change (M2 minus M3)"), adj = 0, col = colors)
+text(right, y, interval(z), adj = 1, col = colors, font = 2)
+axis(1, at = ticks, tick = FALSE, line = -.4)
+mtext("Difference in medication use (percentage points)", side = 1, line = 1.8)
+invisible(dev.off())
+```
+
+![](Figure_3_RQ3.png)
+
+### Estimation
+
+For each income level, the analysis averages predicted probabilities over the same weighted population, including middle-income participants. M3 retains the observed joint distribution of access, demographic and health characteristics for each income scenario. The comparison is descriptive.
+
+The stratified delete-one-PSU jackknife (JKn) uses `r ncol(jk$repweights)` replicates formed from the full adult design before domain selection. Both models use the same weights within each replicate. The change and percentage are calculated within each replicate and each imputation. Rubin's rules combine `r m` imputations with Barnard-Rubin degrees of freedom for scalar intervals. PRs use the log scale. The percentage averages the imputation-specific ratios. Panel B uses two-sided tests against zero.
+

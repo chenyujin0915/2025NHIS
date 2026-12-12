@@ -1,0 +1,204 @@
+---
+title: "5_RQ1"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(survey)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE)
+clean <- readRDS("nhis25_clean.rds")
+demo <- c("age", "race", "region", "urban")
+need <- c("period12m", "health", "chronic_count", "clinical_history")
+models <- list(M0 = NULL, M1 = demo, M2 = c(demo, need))
+
+# Only income changes across imputations. Build the replicate weights once.
+fixed <- c("HHX", "PSTRAT", "PPSU", "WTFA_A", "complete60", "medication",
+           "education", demo, need)
+imp <- split(clean[c(fixed, "income")], clean$IMPNUM_A)
+x <- imp[[1]]
+stopifnot(!anyDuplicated(x$HHX), length(imp) > 1,
+          all(vapply(imp, function(z) all(mapply(identical, z[fixed], x[fixed])), logical(1))))
+full <- svydesign(~PPSU, strata = ~PSTRAT, weights = ~WTFA_A, nest = TRUE, data = x)
+df_design <- degf(subset(full, complete60))
+jk <- subset(as.svrepdesign(full, type = "JKn", mse = TRUE), complete60)
+a <- jk$variables
+exposures <- list(Income = lapply(imp, function(z) z$income[z$complete60]),
+                  Education = list(a$education))
+```
+
+```{r margins, include=FALSE}
+# With additive logits the exposure shifts only the intercept.
+margins <- function(group, adjust) {
+  stopifnot(!anyNA(group))
+  G <- model.matrix(~ group - 1)
+  y <- a$medication
+  k <- ncol(G)
+  if (length(adjust)) {
+    X <- cbind(G, model.matrix(reformulate(adjust), a)[,-1,drop=FALSE])
+    fit <- function(w, start = NULL) {
+      f <- glm.fit(X, y, weights = w / mean(w), family = quasibinomial(), start = start)
+      stopifnot(f$converged, f$rank == ncol(X), all(is.finite(f$coefficients)))
+      f$coefficients
+    }
+    initial <- fit(weights(jk, "sampling"))
+  }
+  withReplicates(jk, function(w, data) {
+    if (length(adjust)) {
+      b <- if (identical(w, jk$pweights)) initial else fit(w, initial)
+      base <- drop(X[,-seq_len(k),drop=FALSE] %*% b[-seq_len(k)])
+      p <- colSums(w * plogis(outer(base, b[seq_len(k)], "+"))) / sum(w)
+    } else {
+      # The saturated M0 model gives the direct weighted group means.
+      p <- drop(crossprod(G, w*y) / crossprod(G, w))
+    }
+    stopifnot(all(p > 0 & p < 1))
+    unname(c(p, p[-1] - p[1], log(p[-1] / p[1])))
+  })
+}
+```
+
+```{r pooling, include=FALSE}
+# Rubin covariance and Barnard-Rubin df for each scalar estimate.
+pool <- function(fits) {
+  m <- length(fits)
+  Q <- do.call(rbind, lapply(fits, coef))
+  U <- Reduce("+", lapply(fits, vcov)) / m
+  B <- if (m > 1) (1 + 1/m) * var(Q) else 0 * U
+  V <- U + B
+  df <- df_design
+  if (m > 1) {
+    lambda <- diag(B) / diag(V)
+    observed <- df_design * (df_design + 1)/(df_design + 3) * (1 - lambda)
+    df <- 1 / (lambda^2/(m-1) + 1/observed)
+  }
+  q <- colMeans(Q)
+  half <- qt(.975, df) * sqrt(diag(V))
+  list(ci = cbind(estimate = q, lower = q-half, upper = q+half), U = U, B = B)
+}
+
+# Joint null: all prevalence differences from the reference equal zero.
+wald <- function(obj, idx, m) {
+  q <- obj$ci[idx, 1]
+  U <- obj$U[idx,idx]
+  k <- length(q)
+  r <- sum(diag(solve(U, obj$B[idx,idx]))) / k
+  Fstat <- drop(crossprod(q, solve(U, q))) / (k * (1+r))
+  df <- df_design
+  if (m > 1) {
+    t <- k * (m-1)
+    stopifnot(t > 4)
+    df <- 4 + (t-4) * (1 + (1-2/t)/r)^2
+  }
+  data.frame(F = Fstat, df1 = k, df2 = df, p = pf(Fstat, k, df, lower.tail = FALSE))
+}
+
+analyse <- function(groups, model) {
+  levels_g <- levels(groups[[1]])
+  k <- length(levels_g)
+  obj <- pool(lapply(groups, margins, adjust = models[[model]]))
+  pd <- k + seq_len(k-1)
+  pr <- pd + k-1
+  list(group = levels_g, rate = 100 * obj$ci[seq_len(k),],
+       pd = 100 * obj$ci[pd,], pr = exp(obj$ci[pr,]),
+       test = wald(obj, pd, length(groups)))
+}
+results <- lapply(exposures, function(groups) {
+  setNames(lapply(names(models), function(key) analyse(groups, key)), names(models))
+})
+```
+
+<style>
+body {font:16px/1.55 system-ui;max-width:1080px;margin:auto;padding:2rem;color:#1c3246}
+h1,h2,h3 {color:#143a52;line-height:1.24} h2 {margin-top:1.6em}
+table {border-collapse:collapse;width:100%;font-size:14px}
+th,td {padding:8px 6px;border-bottom:1px solid #d2e0e4}
+th {background:#e5f1f2;color:#153d48}
+tbody tr:nth-child(3n+1) td {border-top:2px solid #92aeb9}
+img {width:100%;height:auto}
+</style>
+
+## Table 2. Prescription medication use for menopausal symptoms
+
+Women aged 40 to 60 with symptoms in the past 12 months and complete covariates, NHIS 2025. All models use the same `r format(nrow(a), big.mark=",")` women, including `r sum(a$medication)` current users. Income and education enter separate models.
+
+```{r table2, results='asis'}
+interval <- function(x) sprintf("%.2f (%.2f, %.2f)", x[,1], x[,2], x[,3])
+for (e in names(results)) {
+  cat("\n\n### ", e, "\n\n", sep = "")
+  tab <- do.call(rbind, lapply(names(models), function(k) {
+    z <- results[[e]][[k]]
+    data.frame(Model = c(k, rep("", length(z$group)-1)), Group = z$group,
+               Use = interval(z$rate), PD = c("Reference", interval(z$pd)),
+               PR = c("Reference", interval(z$pr)))
+  }))
+  print(knitr::kable(tab, row.names = FALSE, align = "llrrr",
+    col.names = c("Model", "Group", "Use, % (95% CI)", "PD, pp (95% CI)", "PR (95% CI)")))
+  cat("\n\n")
+}
+```
+
+Income is expressed as a percentage of the family poverty threshold. PD is the prevalence difference in percentage points (pp). PR is the prevalence ratio. Each contrast compares a group with the lowest category of the same exposure.
+
+M0 gives survey-weighted crude prevalence. M1 standardizes for age, race and ethnicity, region and urbanization. M2 also standardizes for menstrual history, self-rated health, chronic condition count and a history of breast cancer, stroke or coronary heart disease.
+
+### Joint tests of equal prevalence
+
+```{r tests}
+tests <- do.call(rbind, lapply(names(results), function(e) {
+  data.frame(Exposure = e, Model = names(models),
+             do.call(rbind, lapply(results[[e]], "[[", "test")))
+}))
+tests$p <- format.pval(tests$p, digits = 3, eps = .001)
+knitr::kable(tests, row.names = FALSE, digits = 2,
+             col.names = c("Exposure", "Model", "F", "Numerator df", "Denominator df", "P"))
+```
+
+The joint tests evaluate whether both prevalence differences equal zero. Income uses the large-sample D1 pooled Wald test. Education uses the design-based Wald F test.
+
+## Figure 2. Crude and standardized prescription medication use
+
+```{r figure2, include=FALSE}
+crude <- do.call(rbind, lapply(results, function(z) z$M0$rate))
+adjusted <- do.call(rbind, lapply(results, function(z) z$M2$rate))
+groups <- unlist(lapply(results, function(z) z$M2$group))
+groups <- sub("Bachelor or higher", "Bachelor's degree or higher", groups)
+groups <- sub("Some college or associate", "Some college or associate degree", groups)
+y <- c(7,6,5,3,2,1)
+ticks <- pretty(c(0, crude, adjusted), n = 6)
+draw <- function() {
+  par(mar = c(3.5, 0.2, 2.1, .5), family = "sans", fg = "#243C50")
+  plot.new()
+  plot.window(c(-.67, 1.24) * max(ticks), c(.55, 8.4), xaxs = "i", yaxs = "i")
+  segments(ticks, .55, ticks, 7.45, col = "#D8E3E7")
+  axis(1, at = ticks, labels = paste0(ticks, "%"), tick = FALSE, line = -.5, cex.axis = .9)
+  mtext("Current prescription medication use", side = 1, line = 1.7)
+  left <- -.655 * max(ticks)
+  text(left, c(7.85,3.85), c("Income (% of poverty threshold)", "Education"), adj = 0, font = 2)
+  text(left, y, groups, adj = 0, cex = .87)
+  text(1.12*max(ticks), 7.85, "M2", font = 2, col = "#006D70")
+  points_ci <- function(z, pos, color, marker) {
+    segments(z[,2], pos, z[,3], pos, col = color, lwd = 2)
+    points(z[,1], pos, pch = marker, col = color, bg = "white", cex = 1.18, lwd = 2)
+  }
+  points_ci(crude, y+.14, "#7D899D", 21)
+  points_ci(adjusted, y-.14, "#006D70", 16)
+  text(1.12*max(ticks), y, sprintf("%.1f%%",adjusted[,1]), col = "#006D70", font = 2)
+  legend("top", inset = c(0,-.063), xpd = NA, horiz = TRUE, bty = "n",
+         legend = c("Crude (M0)", "Standardized (M2)"), pch = c(21,16),
+         col = c("#7D899D","#006D70"), pt.lwd = 2, pt.cex = 1.15)
+}
+png("Figure_2_RQ1.png", width = 10, height = 6, units = "in", res = 320)
+draw()
+invisible(dev.off())
+```
+
+![](Figure_2_RQ1.png)
+
+Points show weighted prevalence. Horizontal lines show 95% confidence intervals. The right column gives M2 estimates.
+
+### Estimation
+
+For each exposure level, predicted probabilities are averaged over the survey-weighted regression sample. The stratified delete-one-PSU jackknife (JKn) uses `r ncol(jk$repweights)` replicates constructed in the full adult sample before domain selection. Each replicate re-estimates the group means or refits the logistic model and reweights the target distribution. Differences and log ratios use paired estimates from each replicate.
+
+Income estimates combine `r length(imp)` imputations using Rubin's rules and Barnard-Rubin degrees of freedom for scalar intervals. PRs are pooled on the log scale. Education, the outcome and all adjustment variables are identical across imputations. Education models use one copy of the sample. The complete-data reference uses `r df_design` design degrees of freedom.
+
