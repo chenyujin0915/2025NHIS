@@ -1,0 +1,724 @@
+---
+title: "9_fig_table"
+output: html_document
+---
+
+Place this file beside nhis25_clean.rds from 02_clean.Rmd. Knit once with
+R packages survey, mitools, knitr, zip and rmarkdown installed. The HTML index
+requires Pandoc (included with RStudio). All submission files go to output/.
+The stratified jackknife refits every model in each income imputation.
+On macOS or Linux, set options(mc.cores = 4) before rendering to use four workers.
+
+```{r design, include=FALSE}
+library(mitools)
+out <- "output"
+dir.create(out, showWarnings = FALSE)
+library(survey)
+options(contrasts = c("contr.treatment", "contr.poly"))
+knitr::opts_chunk$set(echo = FALSE, error = FALSE)
+clean <- readRDS("nhis25_clean.rds")
+demo <- c("age", "race", "region", "urban")
+need <- c("period12m", "health", "chronic_count", "clinical_history")
+access <- c("insurance", "usual_care", "cost_barrier")
+fixed <- c("HHX", "PSTRAT", "PPSU", "WTFA_A", "complete60", "medication",
+           demo, need, access, "education", "usual_non_er")
+imp <- split(clean, clean$IMPNUM_A)
+x <- imp[[1]]
+stopifnot(!anyDuplicated(x$HHX), length(imp) > 1,
+          all(vapply(imp, function(z) all(mapply(identical, z[fixed], x[fixed])), logical(1))))
+full <- svydesign(~PPSU, strata = ~PSTRAT, weights = ~WTFA_A, nest = TRUE, data = x[c(fixed, "income", "sample60")])
+domain <- subset(full, complete60)
+df_design <- degf(domain)
+jk <- subset(as.svrepdesign(full, type = "JKn", mse = TRUE), complete60)
+a <- domain$variables
+stopifnot(all(complete.cases(a)), identical(a$HHX, jk$variables$HHX))
+insured <- a$insurance != "Uninsured"
+w0 <- weights(domain)
+base <- c("income", demo, need)
+
+# Prepare each additive logistic model once per imputation.
+prepare <- function(z, rhs) {
+  X <- model.matrix(reformulate(rhs), z)
+  fit <- function(w, start = NULL) {
+    f <- glm.fit(X, z$medication, weights = w/mean(w), family = quasibinomial(), start = start)
+    stopifnot(f$converged, f$rank == ncol(X), all(is.finite(f$coefficients)))
+    f$coefficients
+  }
+  list(X = X, rhs = rhs, fit = fit, initial = fit(z$WTFA_A), weights = z$WTFA_A)
+}
+
+# Return all group margins from one fit, including binary access indicators.
+prob <- function(model, term, b) {
+  X <- model$X
+  j <- which(attr(X, "assign") == match(term, model$rhs))
+  eta <- drop(X %*% b - X[,j,drop=FALSE] %*% b[j])
+  plogis(outer(eta, c(0, b[j]), "+"))
+}
+predictors <- function(model, term, b) {
+  p <- prob(model, term, b)
+  p[,c(1,ncol(p))]
+}
+refit <- function(model, w) {
+  if (identical(w, model$weights)) model$initial else model$fit(w, model$initial)
+}
+
+contrast <- function(p, w) {
+  rates <- drop(crossprod(w, p)) / sum(w)
+  unname(c(rates[2] - rates[1], log(rates[2] / rates[1])))
+}
+
+# Joint Taylor linearization includes the fitted coefficients and target distribution.
+linear_gap <- function(model, z) {
+  X <- model$X
+  b <- model$initial
+  mu <- plogis(drop(X %*% b))
+  w <- w0 / sum(w0)
+  info <- crossprod(X, X * (w * mu * (1-mu)))
+  score <- X * (z$medication - mu)
+  influence <- function(level) {
+    new <- z
+    new$income[] <- level
+    M <- model.matrix(reformulate(model$rhs), new)
+    p <- plogis(drop(M %*% b))
+    gradient <- colSums(M * (w*p*(1-p)))
+    p + drop(score %*% solve(info, gradient))
+  }
+  lev <- levels(z$income)
+  influence(tail(lev, 1)) - influence(lev[1])
+}
+
+# M0 uses direct estimates. M1 to M3 share a standardization population.
+primary <- function(z, term, m2, m3) {
+  G <- model.matrix(~group - 1, data.frame(group = z[[term]]))
+  m1 <- prepare(z, c(term, demo))
+  function(w,b2,b3) {
+    summarize <- function(p) c(p, p[-1]-p[1], log(p[-1]/p[1]))
+    margins <- function(f, b, key = term)
+      drop(crossprod(w, prob(f, key, b))) / sum(w)
+    crude <- drop(crossprod(G, w*z$medication) / crossprod(G, w))
+    b1 <- refit(m1,w)
+    p2 <- margins(m2,b2)
+    p3 <- margins(m3,b3)
+    gap <- function(p) tail(p,1)-p[1]
+    c(summarize(crude), summarize(margins(m1,b1)),
+      summarize(p2), summarize(p3), (gap(p2)-gap(p3))/gap(p2),
+      unlist(lapply(access, function(key) summarize(margins(m3,b3,key)))),
+      b1 = b1, b2 = b2, b3 = b3)
+  }
+}
+edu2 <- prepare(a, c("education",demo,need))
+edu3 <- prepare(a, c(edu2$rhs,access))
+edu_main <- primary(a,"education",edu2,edu3)
+education_fit <- withReplicates(jk, function(w,data)
+  edu_main(w,refit(edu2,w),refit(edu3,w)))
+run_one <- function(data) {
+  z <- a
+  z$income <- data$income[data$complete60]
+  stopifnot(!anyNA(z$income))
+  common <- c(base, access)
+  age_curve <- replace(base, base == "age", "splines::ns(age, df = 3)")
+  pair <- function(d, rhs) list(prepare(d, rhs), prepare(d, c(rhs, access)))
+  main <- pair(z, base)
+  primary_income <- primary(z,"income",main[[1]],main[[2]])
+  joint <- pair(z, c(base, "education"))
+  curve <- pair(z, age_curve)
+  covered <- pair(droplevels(z[insured,]), base)
+  strict <- prepare(z, replace(common, common == "usual_care", "usual_non_er"))
+
+  # Hold the overlap target fixed across paired replicates within each imputation.
+  lev <- levels(z$income)
+  ends <- z$income %in% c(lev[1], tail(lev, 1))
+  z$high <- as.integer(z$income == tail(lev, 1))
+  ps <- glm(reformulate(c(demo, need, access), "high"), data = z, subset = ends,
+            weights = WTFA_A/mean(WTFA_A), family = quasibinomial())
+  score <- predict(ps, newdata = z, type = "response")
+  keep <- score >= .05 & score <= .95
+  stopifnot(ps$converged, all(is.finite(score)), any(keep))
+
+  # Reuse main predictions for the restricted target and M2 for the stricter definition.
+  calc <- function(w, data) {
+    margins <- function(pair, weights) {
+      b2 <- refit(pair[[1]], weights)
+      b3 <- refit(pair[[2]], weights)
+      list(m2 = predictors(pair[[1]], "income", b2),
+           m3 = predictors(pair[[2]], "income", b3),
+           care = predictors(pair[[2]], "usual_care", b3), b2 = b2, b3 = b3)
+    }
+    measures <- function(p, weights) {
+      before <- weighted.mean(p$m2[,2] - p$m2[,1], weights)
+      after <- contrast(p$m3, weights)
+      care <- contrast(p$care, weights)
+      c(M2 = before, M3 = after[1], change = before-after[1],
+        logPR = after[2], care = care[1], care_logPR = care[2])
+    }
+    original <- margins(main, w)
+    mutual <- margins(joint, w)
+    b <- refit(strict, w)
+    alt <- list(m2 = original$m2, m3 = predictors(strict, "income", b),
+                care = predictors(strict, "usual_non_er", b))
+    edu <- predictors(joint[[1]], "education", mutual$b2)
+    stats <- cbind(
+      Main = measures(original, w), Mutual = measures(mutual, w),
+      Age = measures(margins(curve, w), w), Care = measures(alt, w),
+      Insured = measures(margins(covered, w[insured]), w[insured]),
+          Overlap = measures(original, w*keep))
+    c(as.vector(stats), primary_income(w,original$b2,original$b3), education = weighted.mean(edu[,2] - edu[,1], w))
+  }
+  estimates <- withReplicates(jk, calc)
+  lin2 <- linear_gap(main[[1]], z)
+  lin3 <- linear_gap(main[[2]], z)
+  taylor <- svymean(~lin2 + lin3 + I(lin2-lin3), update(domain, lin2 = lin2, lin3 = lin3))
+  list(jk = estimates, taylor = taylor, kept = sum(keep), share = weighted.mean(keep,w0))
+}
+
+workers <- if (.Platform$OS.type == "windows") 1L else getOption("mc.cores", 2L)
+runs <- parallel::mclapply(imp, run_one, mc.cores = min(workers, length(imp)))
+stopifnot(all(vapply(runs, function(r) is.list(r) && !is.null(r$jk), logical(1))))
+# Rubin pooling with Barnard-Rubin degrees of freedom for imputed contrasts.
+pool <- function(fits, df = df_design) {
+  Q <- do.call(rbind, lapply(fits, coef))
+  U <- Reduce("+", lapply(fits, vcov))/length(fits)
+  m <- nrow(Q)
+  B <- if (m > 1) (1+1/m)*var(Q) else 0*U
+  v <- diag(U+B)
+  if (m > 1) {
+    lambda <- diag(B)/v
+    observed <- df*(df+1)/(df+3)*(1-lambda)
+    df <- 1/(lambda^2/(m-1)+1/observed)
+  }
+  q <- colMeans(Q)
+  half <- qt(.975, df)*sqrt(v)
+  list(ci = cbind(q, lower = q-half, upper = q+half), U = U, B = B, m = m)
+}
+spec <- c(Main = "Main analysis", Mutual = "Mutual adjustment", Age = "Nonlinear age",
+          Care = "Stricter care definition", Insured = "Insured only", Overlap = "Restricted target")
+idx <- matrix(seq_len(6*length(spec)), ncol = length(spec),
+              dimnames = list(c("M2","M3","change","logPR","care","care_logPR"),names(spec)))
+df <- rep(df_design, length(coef(runs[[1]]$jk)))
+df[idx[,"Insured"]] <- degf(subset(domain, insurance != "Uninsured"))
+inc <- pool(lapply(runs,"[[","jk"),df)
+edu <- pool(list(education_fit))
+ci <- inc$ci
+taylor <- 100*pool(lapply(runs,"[[","taylor"))$ci
+get_ci <- function(key) {
+  z <- ci[idx[key,],]
+  if (key %in% c("logPR","care_logPR")) exp(z) else 100*z
+}
+fmt <- function(z, digits = 2) {
+  f <- paste0("%.",digits,"f")
+  sprintf(paste0(f," (",f,", ",f,")"),z[,1],z[,2],z[,3])
+}
+# Decode margins in their model order. Use logit limits for access prevalence.
+decode <- function(obj, term, offset = 0) {
+  pos <- offset
+  take <- function(n) {
+    j <- pos + seq_len(n)
+    pos <<- pos+n
+    j
+  }
+  summarize <- function(key, logit = FALSE) {
+    groups <- if (is.factor(a[[key]])) levels(a[[key]]) else c("No","Yes")
+    k <- length(groups)
+    p <- obj$ci[take(k),,drop = FALSE]
+    if (logit) {
+      h <- (p[,3]-p[,1])/(p[,1]*(1-p[,1]))
+      p[,2:3] <- plogis(qlogis(p[,1])+cbind(-h,h))
+    }
+    j <- take(k-1)
+    pd <- 100*obj$ci[j,,drop = FALSE]
+    pr <- exp(obj$ci[take(k-1),,drop = FALSE])
+    joint <- NA_real_
+    if (k > 2) {
+      U <- obj$U[j,j]
+      r <- sum(diag(solve(U,obj$B[j,j])))/(k-1)
+      stat <- drop(crossprod(pd[,1],solve(U,pd[,1])))/1e4/((k-1)*(1+r))
+      t <- (k-1)*(obj$m-1)
+      den <- if (obj$m == 1 || r == 0) df_design else 4+(t-4)*(1+(1-2/t)/r)^2
+      joint <- pf(stat,k-1,den,lower.tail = FALSE)
+    }
+    list(rate = 100*p, pd = pd, pr = pr, joint = joint,
+         rows = cbind(groups,fmt(100*p),c("Ref.",fmt(pd)),c("Ref.",fmt(pr))))
+  }
+  models <- lapply(0:3, function(i) summarize(term))
+  share <- 100*obj$ci[take(1),,drop = FALSE]
+  care <- setNames(lapply(access,summarize,logit = TRUE),access)
+  beta <- lapply(list(demo,c(demo,need),c(demo,need,access)),function(rhs) {
+    X <- model.matrix(reformulate(c(term,rhs)),a)
+    b <- obj$ci[take(ncol(X)),]
+    rownames(b) <- colnames(X)
+    b
+  })
+  stopifnot(pos + (term == "income") == nrow(obj$ci))
+  list(models = models, share = share, care = care, beta = beta)
+}
+I1 <- decode(inc,"income",length(idx))
+E1 <- decode(edu,"education")
+gap <- do.call(rbind,lapply(I1$models,function(m) tail(m$pd,1)))
+stopifnot(max(abs(gap[3:4,]-100*ci[idx[c("M2","M3"),"Main"],])) < 1e-5)
+```
+
+```{r descriptive, include=FALSE}
+ages <- c(40,44,48,52,56,61)
+age_labels <- paste(head(ages,-1),tail(ages,-1)-1,sep="-")
+labels <- c(income = "Family income", education = "Education",
+            age = "Age (years)", race = "Race and ethnicity", region = "Region",
+            urban = "Urbanization", insurance = "Insurance", usual_care = "Usual source of care",
+            cost_barrier = "Cost barrier", period12m = "Recent period",
+            health = "Self-rated health", chronic_count = "Chronic conditions",
+            clinical_history = "Clinical history")
+
+# Only income varies. Reuse the survey structure for each imputation.
+descriptive <- subset(full,sample60)
+designs <- lapply(imp, function(z) {
+  des <- descriptive
+  des$variables$income <- z$income[z$sample60]
+  des
+})
+main <- designs[[1]]$variables
+
+# Direct proportions use Korn-Graubard intervals. Income uses Rubin pooling.
+estimate <- function(domains, formula) {
+  n <- vapply(domains, nrow, integer(1))
+  df <- min(vapply(domains, degf, numeric(1)))
+  if (length(domains) == 1) {
+    fit <- svyciprop(formula, domains[[1]], method = "beta")
+    p <- as.numeric(fit)
+    v <- as.numeric(vcov(fit))
+    ci <- as.numeric(confint(fit))
+  } else {
+    fits <- lapply(domains, function(d) svymean(formula, d))
+    pool <- MIcombine(fits, df.complete = df)
+    p <- as.numeric(coef(pool))
+    v <- as.numeric(vcov(pool))
+    ci <- p + c(-1, 1) * qt(.975, pool$df) * sqrt(v)
+  }
+  eff <- p * (1 - p) / v
+  width <- diff(ci)
+  suppress <- min(n, eff) < 30 || width >= .30 ||
+    (width > .05 && width > 1.3 * min(p, 1 - p))
+  data.frame(suppress, p, se = sqrt(v), lower = ci[1], upper = ci[2],
+             effective_n = eff, deff = mean(n) / eff, df)
+}
+
+count_range <- function(n) paste(unique(range(n)), collapse = "-")
+interval <- function(a) {
+  if (a$suppress) return("Suppressed")
+  sprintf("%.2f (%.2f, %.2f)", 100*a$p, 100*a$lower, 100*a$upper)
+}
+
+row_stats <- function(ds, label, category) {
+  members <- lapply(ds, function(d) subset(d, member == 1))
+  share <- estimate(ds, ~member)
+  use <- estimate(members, ~medication)
+  data.frame(variable = label, category,
+             n = count_range(sapply(members, nrow)),
+             events = count_range(sapply(members, function(d) sum(d$variables$medication))),
+             share = interval(share), use = interval(use), use)
+}
+
+# Only income varies across imputations. Exclude missing responses per variable.
+summarize_var <- function(key) {
+  ds <- if (key == "income") designs else designs[1]
+  ds <- lapply(ds, function(d) {
+    value <- d$variables[[key]]
+    if (key == "age") value <- cut(value,ages,age_labels,right=FALSE)
+    if (key == "chronic_count") value <- cut(value, c(0,1,2,Inf), right = FALSE,
+                                              labels = c("0","1","2+"))
+    if (!is.factor(value)) value <- factor(value, 0:1, c("No","Yes"))
+    d$variables$category <- value
+    subset(d, !is.na(category))
+  })
+  categories <- levels(ds[[1]]$variables$category)
+  do.call(rbind, lapply(categories, function(level) {
+    groups <- lapply(ds, function(d) {
+      d$variables$member <- as.integer(d$variables$category == level)
+      d
+    })
+    row_stats(groups, labels[[key]], level)
+  }))
+}
+
+overall <- estimate(designs[1], ~medication)
+total <- data.frame(variable = "Overall", category = "All", n = as.character(nrow(main)),
+                    events = as.character(sum(main$medication)), share = "100.0",
+                    use = interval(overall), overall)
+results <- rbind(total, do.call(rbind, lapply(names(labels), summarize_var)))
+table1 <- results[c("variable", "category", "n", "events", "share", "use")]
+table1$variable[duplicated(table1$variable)] <- ""
+missing_n <- colSums(is.na(main[names(labels)]))
+women <- with(x, SEX_A %in% 2 & age %in% 40:60)
+eligible <- women & x$eligible
+symptoms <- eligible & x$symptom %in% 1
+flow <- c(nrow(x),sum(women),sum(eligible),sum(symptoms),nrow(main),nrow(a))
+stopifnot(all(diff(flow)<=0))
+# NCHS Data Brief 575, data tables for Figures 1 and 5. Published percentages and SEs.
+official <- c(49.4,23.9,48.1,62.0,67.4,53.1,15.6,12.3,9.9,12.8,21.9,17.7)
+official_se <- c(1.1,1.9,2.5,2.7,2.3,2.1,1.1,2.9,1.9,2.0,2.5,2.2)
+sym_design <- subset(update(full, symptom=as.numeric(symptoms), eligible60=eligible,
+                            group=cut(x$age,ages,age_labels,right=FALSE)), eligible60)
+sym_stat <- function(d) {
+  f <- svymean(~symptom,d)
+  c(p=unname(coef(f)),se=as.numeric(SE(f)))
+}
+sym <- rbind(sym_stat(sym_design),t(sapply(age_labels,function(g)
+  sym_stat(subset(sym_design,group==g)))))
+replicated <- 100*rbind(sym,as.matrix(results[results$variable %in% c("Overall",labels["age"]),c("p","se")]))
+stopifnot(length(official)==nrow(replicated))
+```
+
+```{r word, include=FALSE}
+# Minimal WordprocessingML keeps the tables editable and sets the same three rules in every file.
+join <- function(...) paste0(...,collapse="")
+para <- function(s, size=10, bold=FALSE, align="left", pad=30) {
+  s <- gsub("<","&lt;",gsub("&","&amp;",s,fixed=TRUE),fixed=TRUE)
+  paste0('<w:p><w:pPr><w:spacing w:before="',pad,'" w:after="',pad,
+         '"/><w:jc w:val="',align,'"/></w:pPr><w:r><w:rPr>',
+         '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/>',
+         if(bold) '<w:b/>' else '', '<w:sz w:val="',size*2,'"/></w:rPr>',
+         '<w:t xml:space="preserve">',s,'</w:t></w:r></w:p>')
+}
+doc <- function(file, content, wide=FALSE) {
+  tmp <- tempfile()
+  dir.create(tmp)
+  dir.create(file.path(tmp,"_rels"))
+  dir.create(file.path(tmp,"word"))
+  on.exit(unlink(tmp,recursive=TRUE))
+  ns <- "http://schemas.openxmlformats.org/"
+  writeLines(paste0('<Types xmlns="',ns,'package/2006/content-types">',
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+    file.path(tmp,"[Content_Types].xml"))
+  writeLines(paste0('<Relationships xmlns="',ns,'package/2006/relationships">',
+    '<Relationship Id="rId1" Type="',ns,'officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
+    file.path(tmp,"_rels",".rels"))
+  page <- if(wide) 'w:w="15840" w:h="12240" w:orient="landscape"' else 'w:w="12240" w:h="15840"'
+  xml <- paste0('<w:document xmlns:w="',ns,'wordprocessingml/2006/main"><w:body>',join(content),
+    '<w:sectPr><w:pgSz ',page,'/><w:pgMar w:top="990" w:bottom="990" w:left="1080" w:right="1080"',
+    ' w:header="480" w:footer="480" w:gutter="0"/></w:sectPr></w:body></w:document>')
+  writeLines(enc2utf8(xml),file.path(tmp,"word","document.xml"),useBytes=TRUE)
+  zip::zip(file.path(normalizePath(out),paste0(file,".docx")),c("[Content_Types].xml","_rels/.rels","word/document.xml"),
+           root=tmp,mode="mirror",include_directories=FALSE)
+}
+rule <- function(edge,thick=10)
+  paste0('<w:',edge,' w:val="single" w:sz="',thick,'" w:color="000000"/>')
+pagebreak <- '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+panel <- function(title, data, heads, widths, notes, left=1, size=10, wide=FALSE, pad=35) {
+  d <- rbind(heads,unname(as.matrix(data)))
+  stopifnot(!anyNA(d),ncol(d)==length(widths),ncol(d)==length(heads))
+  w <- round(widths/sum(widths)*if(wide) 13680 else 10080)
+  row <- function(i) {
+    align <- ifelse(seq_along(w)<=left,"left","right")
+    cells <- paste0('<w:tc><w:tcPr><w:tcW w:type="dxa" w:w="',w,'"/>',
+      if(i==1) paste0('<w:tcBorders>',rule("bottom",6),'</w:tcBorders>') else '',
+      '</w:tcPr>',para(d[i,],size,i==1,align,pad),'</w:tc>')
+    paste0('<w:tr><w:trPr><w:cantSplit/>',if(i==1) '<w:tblHeader/>' else '',
+           '</w:trPr>',join(cells),'</w:tr>')
+  }
+  paste0(para(title,12,TRUE,pad=105),'<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="',sum(w),
+     '"/><w:tblBorders>',rule("top"),rule("bottom"),'</w:tblBorders><w:tblLayout w:type="fixed"/>',
+     '</w:tblPr><w:tblGrid>',join('<w:gridCol w:w="',w,'"/>'),'</w:tblGrid>',
+     join(vapply(seq_len(nrow(d)),row,"")),'</w:tbl>',join(para(notes,9.5,pad=55)))
+}
+tbl <- function(id,title,...,wide=FALSE)
+  doc(paste0("Table_",id),panel(paste0("Table ",id,". ",title),...,wide=wide),wide)
+```
+
+```{r main-tables, include=FALSE}
+source_note <- "Source: 2025 National Health Interview Survey (NHIS), United States."
+sample_note <- sprintf("%s Women aged 40–60 reporting menopausal symptoms in the past year (n = %s, %s current users).",
+  source_note,format(nrow(a),big.mark=","),sum(a$medication))
+pd_note <- "PD = prevalence difference in percentage points (pp). PR = prevalence ratio. Parentheses give 95% confidence intervals."
+models_note <- paste("M0 is survey weighted and unadjusted. M1 standardizes for age, race and ethnicity, region, and urbanization.",
+  "M2 adds menstrual history, self-rated health, chronic condition count, and clinical history.")
+m3_note <- "M3 adds insurance, usual source of care, and cost barriers to M2."
+high_note <- "Income groups reflect family income as a percentage of the poverty threshold. Contrasts compare ≥400% with <200%."
+mi_note <- sprintf("Income estimates combine %d imputations. Count ranges reflect differences across imputations.",length(imp))
+p_text <- function(p) ifelse(p<.001,"<.001",sprintf("%.3f",p))
+stack <- function(items) do.call(rbind,unname(items))
+first <- function(s,n) c(s,rep("",n-1))
+tbl(1,"Characteristics of women aged 40–60 with menopausal symptoms, United States, 2025",
+    table1,c("Characteristic","Group","n","Users","Share, % (95% CI)","Use, % (95% CI)"),
+    c(20,23,9,9,19,20),
+    c(source_note,"Counts are unweighted. Share is the weighted percentage among valid responses. Use is the weighted percentage currently taking prescription medication for menopausal symptoms within each group.",
+      mi_note,"Income is relative to the poverty threshold. NH = non-Hispanic. Recent period refers to the past 12 months. Clinical history includes breast cancer, stroke, or coronary heart disease. Estimates are suppressed for small nominal or effective samples or wide confidence intervals (NCHS Series 2, No. 175)."),
+    left=2,size=9,pad=6)
+ses_rows <- function(obj,title) {
+  stack(lapply(1:3,function(i) {
+    m <- obj$models[[i]]
+    k <- nrow(m$rows)
+    cbind(first(if(i==1) title else "",k),first(paste0("M",i-1),k),m$rows,
+          first(p_text(m$joint),k))
+  }))
+}
+tbl(2,"Prescription medication use for menopausal symptoms by family income and education",
+    rbind(ses_rows(I1,"Income"),ses_rows(E1,"Education")),
+    c("Measure","Model","Group","Use, %","PD, pp","PR","Global p"),
+    c(10,7,22,18,19,17,7),c(sample_note,models_note,pd_note,
+    "Income (percentage of the poverty threshold) and education enter separate models. Ref. = reference group. Global p tests equal prevalence across all groups within each model."),
+    left=3,wide=TRUE,pad=54)
+access_rows <- function(obj,title) {
+  z <- stack(lapply(access,function(key) {
+    r <- obj$care[[key]]$rows
+    cbind(first(labels[[key]],nrow(r)),r)
+  }))
+  cbind(first(title,nrow(z)),z)
+}
+tbl(3,"Healthcare access and standardized prescription medication use for menopausal symptoms",
+    rbind(access_rows(I1,"Income"),access_rows(E1,"Education")),
+    c("SES measure","Access measure","Group","Use, %","PD, pp","PR"),c(13,19,13,18,20,17),
+    c(sample_note,pd_note,"SES = socioeconomic status. Ref. = reference group. Models include either income or education, demographic and health variables, and all three access measures. Each comparison standardizes over the other predictors.",
+    sprintf("Global p for insurance: %s (income model) and %s (education model). The uninsured group includes %d users among %d respondents.",
+       p_text(I1$care$insurance$joint),p_text(E1$care$insurance$joint),
+       sum(a$medication[!insured]),sum(!insured))),left=3,wide=TRUE,pad=72)
+rates <- t(sapply(I1$models,function(m) fmt(m$rate)))
+pr <- sapply(I1$models,function(m) fmt(tail(m$pr,1)))
+paired <- get_ci("change")[1,,drop=FALSE]
+tbl(4,"Income differences in prescription medication use before and after standardization for healthcare access",
+    cbind(paste0("M",0:3),rates,fmt(gap),pr),
+    c("Model",levels(a$income),"PD, pp","PR"),c(8,18,19,19,19,17),
+    c(sprintf("Paired reduction in the gap (M2 minus M3), pp: %s. Relative reduction, %%: %s.",fmt(paired),fmt(I1$share)),
+      sample_note,high_note,models_note,m3_note,pd_note,
+      "Income columns report use in percent. Changes compare model estimates in the same sample and do not estimate causal effects."),
+    wide=TRUE,pad=90)
+```
+
+```{r supplement, include=FALSE}
+dictionary <- rbind(
+ c("Survey design","HHX, WTFA_A, PSTRAT, PPSU","Household identifier, adult weight, stratum and primary sampling unit (PSU). PSUs are nested in strata."),
+ c("Eligibility","SEX_A, AGEP_A, HYSTEV1_A, OVREMEV_A, PREGNOW_A, LIVEBIRTH1_A","Women aged 40–60 in the menopause module. Exclude affirmative reports of hysterectomy, removal of both ovaries, current pregnancy or live birth in the past year. Follow NHIS routing for unknowns and skips."),
+ c("Symptoms","MNPSYMP_A","Menopausal symptoms in the past 12 months. Include women who answered yes."),
+ c("Current use","MNPRXMED_A","Currently taking prescription medication for menopausal symptoms. Include valid yes and no responses."),
+ c("Family income","RATCAT_A, IMPNUM_A, IMPINCFLG_A","Income file. Categories 1–7, 8–11 and 12–14 indicate <200%, 200–399% and ≥400% of the poverty threshold. Link by HHX within imputation. Flag >0 indicates imputed income."),
+ c("Education","EDUCP_A","1–4: high school or less. 5–7: some college or associate degree. 8–10: bachelor’s degree or higher."),
+ c("Age","AGEP_A","Years, continuous. Descriptive groups follow NCHS Data Brief 575. Sensitivity analysis uses a natural spline with 3 degrees of freedom."),
+ c("Race and ethnicity","HISPALLP_A","1: Hispanic. Non-Hispanic groups: 2 White, 3 Black, 4 Asian, 5–7 other or multiple races."),
+ c("Region","REGION","1–4: Northeast, Midwest, South, West."),
+ c("Urbanization","URBRRL23","1–4: large central metro, large fringe metro, medium or small metro, nonmetropolitan."),
+ c("Menstrual history","MNPPD12M_A","Menstrual period in the past 12 months."),
+ c("Self-rated health","PHSTAT_A","1–2: excellent or very good. 3: good. 4–5: fair or poor."),
+ c("Chronic conditions","HYPEV_A, DIBEV_A, COPDEV_A, ARTHEV_A","Count of hypertension, diabetes, chronic obstructive pulmonary disease and arthritis (0–4). Linear term in models."),
+ c("Clinical history","CANEV_A, BREASCAN_A, STREV_A, CHDEV_A","Any breast cancer, stroke or coronary heart disease. No cancer history counts as no breast cancer."),
+ c("Insurance","COVER_A","1: private. 2–3: public or other. 4: uninsured."),
+ c("Usual source of care","USUALPL_A, USPLKIND_A","1 or 3: one or more usual places. 2: none. Stricter definition excludes emergency departments and respondents without a single usual site (type 3 or 6)."),
+ c("Cost barrier","MEDDL12M_A, MEDNG12M_A","Delayed or forgone medical care due to cost in the past 12 months. Either affirmative response counts as yes. Both must be negative for no."))
+tbl("S1","Data sources, variable definitions and coding",dictionary,c("Measure","NHIS variables","Definition"),
+    c(19,29,52),c(source_note,"Sample Adult file (adult25.csv) and multiply imputed income file (adultinc25.csv). Unless specified, 1 = yes, 2 = no. Other responses are missing for binary items. Models use complete covariates after income imputation."),left=3,size=9.5,pad=28)
+one <- function(x) sprintf("%.1f",x)
+tbl("S2","Replication of national estimates by age, United States, 2025",
+    cbind(c(first("Symptoms",6),first("Current use",6)),rep(c("Overall",age_labels),2),
+          one(official),one(replicated[,1]),one(round(replicated[,1],1)-official),
+          one(official_se),one(replicated[,2])),
+    c("Outcome","Age, y","NCHS, %","NHIS, %","Diff., pp","NCHS SE","NHIS SE"),c(19,12,14,14,13,14,14),
+    c("NCHS = National Center for Health Statistics. Published estimates: NCHS Data Brief 575, data tables for Figures 1 and 5. NHIS columns show estimates recalculated from the 2025 Sample Adult file.",
+      sprintf("Symptoms: eligible women, including unknown responses in the denominator only (n = %d). Current use: symptomatic women with valid prescription medication responses (n = %d).",nrow(sym_design),nrow(main)),
+      "Difference = recalculated minus published percentage at published precision. Standard errors (SE) and differences are in percentage points (pp)."),left=2,pad=65)
+miss <- c(missing_n,sum(!main$complete60),nrow(a))
+tbl("S3","Covariate completeness among women reporting menopausal symptoms",
+    cbind(c(labels,"Any missing covariate","Complete for regression"),miss,sprintf("%.2f",100*miss/nrow(main))),
+    c("Measure","Unweighted n","Percent"),c(52,25,23),
+    c(sprintf("Denominator: %d women with a valid medication response. Rows above the final row show missing responses. A respondent may have missing values for more than one measure.",nrow(main)),
+      sprintf("Income missingness is measured after imputation. NHIS imputed income for %d women (%.2f%%).",sum(x$income_imputed[x$sample60]),100*mean(x$income_imputed[x$sample60])),source_note),pad=65)
+
+# Event counts and design diagnostics use the regression domain.
+cells <- function(k) {
+  v <- a[[k]]
+  if (k %in% c("period12m","clinical_history","usual_care","cost_barrier"))
+    v <- factor(v,0:1,c("No","Yes"))
+  t <- table(v,a$medication)
+  cbind(first(labels[[k]],nrow(t)),rownames(t),rowSums(t),t[,2],t[,1])
+}
+by_group <- stack(lapply(c("education","race","region","urban",need,access),cells))
+crossings <- stack(lapply(access,function(k) {
+  rows <- lapply(imp,function(d) {
+    t <- table(d$income[d$complete60],a[[k]],a$medication)
+    cbind(n=c(t[,,1]+t[,,2]),users=c(t[,,2]))
+  })
+  values <- if(is.factor(a[[k]])) levels(a[[k]]) else c("No","Yes")
+  g <- expand.grid(levels(a$income),values)
+  n <- sapply(rows,function(r) r[,1])
+  u <- sapply(rows,function(r) r[,2])
+  cbind(first(labels[[k]],nrow(g)),as.character(g[,2]),as.character(g[,1]),
+        apply(n,1,count_range),apply(u,1,count_range),rowSums(n==0),rowSums(n>0 & u==0))
+}))
+doc("Table_S4",c(panel("Table S4. Medication users and sparse cells in the regression sample",
+   by_group,c("Characteristic","Group","n","Users","Nonusers"),c(28,32,12,13,15),
+   c(sample_note,"A. Unweighted counts. NH = non-Hispanic. Age and the number of chronic conditions enter models as linear terms."),2,pad=18),
+   pagebreak,panel("Table S4 (continued). Income by healthcare access",
+   crossings,c("Measure","Group","Income","n","Users","Empty","Zero users"),c(22,16,14,12,12,11,13),
+   c("B. Income categories use the family poverty threshold. Empty counts imputations without respondents in the cell. Zero users counts nonempty imputations without a medication user.",mi_note),3,pad=42)))
+design_stats <- function(d) {
+  z <- d$variables
+  ps <- table(unique(z[c("PSTRAT","PPSU")])$PSTRAT)
+  w <- weights(d)
+  c(nrow(z),length(ps),sum(ps),sum(ps==1),degf(d),round(min(w)),round(median(w)),
+    round(max(w)),round(sd(w)/mean(w),3),round(sum(w)^2/sum(w^2),1))
+}
+rate <- svymean(~medication,domain)
+eff <- as.numeric(coef(rate)*(1-coef(rate))/vcov(rate))
+tbl("S5","Survey design, sampling weights and effective sample size",
+    cbind(c("Respondents","Strata","Primary sampling units","Single-PSU strata","Design degrees of freedom",
+       "Minimum weight","Median weight","Maximum weight","Weight coefficient of variation","Kish effective sample size"),
+       design_stats(full),design_stats(domain)),c("Measure","All adults","Regression sample"),c(52,23,25),
+    c(source_note,sprintf("For medication use in the regression sample, the weighted prevalence was %.2f%% (SE %.2f percentage points). The design effect was %.2f and the outcome-specific effective sample size was %.1f.",
+    100*coef(rate),100*SE(rate),nrow(a)/eff,eff),
+    "PSU = primary sampling unit. Kish effective sample size reflects unequal weights. Outcome-specific effective sample size divides p(1 − p) by the design-based variance of the estimated prevalence p."),pad=70)
+
+# Complete conditional logistic coefficients, with a separate page for each exposure.
+coef_panel <- function(obj,key,letter) {
+  term <- c("Intercept",levels(a[[key]])[-1],"Age (per year)",levels(a$race)[-1],levels(a$region)[-1],
+    levels(a$urban)[-1],"Period in past year",levels(a$health)[-1],"Chronic condition count",
+    "Clinical history",levels(a$insurance)[-1],"Usual source of care","Cost barrier")
+  B <- obj$beta
+  tab <- sapply(B,function(b) {
+    ii <- match(rownames(B[[3]]),rownames(b))
+    ifelse(is.na(ii),"…",fmt(b,3)[ii])
+  })
+  stopifnot(length(term)==nrow(tab))
+  panel(paste0("Table S6",letter,". Logistic regression coefficients for current medication use by ",if(key=="income") "income" else "education"),
+    cbind(term,tab),c("Predictor","M1, β (95% CI)","M2, β (95% CI)","M3, β (95% CI)"),c(28,24,24,24),
+    c(sample_note,paste("Reference groups:",paste0(levels(a[[key]])[1],if(key=="income") " of the poverty threshold," else ","),
+     "Hispanic, Northeast, large central metro, excellent or very good health, private insurance, and no for binary indicators."),
+     "β is a conditional log-odds coefficient. CI = confidence interval. NH = non-Hispanic. Ellipsis indicates a term outside the model. M0 reports direct group estimates in Table 2. Clinical history includes breast cancer, stroke, or coronary heart disease."),
+     size=9.5,pad=30)
+}
+doc("Table_S6",c(coef_panel(I1,"income","A"),pagebreak,coef_panel(E1,"education","B")))
+target <- rep(as.character(nrow(a)),length(spec))
+target[names(spec)=="Insured"] <- sum(insured)
+target[names(spec)=="Overlap"] <- count_range(sapply(runs,"[[","kept"))
+scenarios <- cbind(unname(spec),target)
+spec_note <- paste("Mutual adjustment adds education. Nonlinear age uses a natural spline with 3 degrees of freedom.",
+  "The stricter definition excludes emergency rooms and no single usual site. The restricted target includes predicted probabilities of high versus low income from 0.05 to 0.95 within each imputation.")
+tbl("S7","Sensitivity analyses of income differences in medication use",
+    cbind(scenarios,fmt(get_ci("M2")),fmt(get_ci("M3")),fmt(get_ci("change"),3),fmt(get_ci("logPR"))),
+    c("Analysis","Target n","M2 gap, pp","M3 gap, pp","M2 minus M3, pp","M3 PR"),c(19,10,17,17,21,16),
+    c(source_note,high_note,pd_note,models_note,m3_note,spec_note,
+      paste("With income adjustment, the M2 education gap (bachelor’s degree or higher vs. high school or less) was",fmt(100*tail(ci,1)),"pp.")),
+    wide=TRUE,pad=80)
+tbl("S8","Sensitivity analyses of usual source of care and medication use",
+    cbind(scenarios,fmt(get_ci("care")),fmt(get_ci("care_logPR"))),
+    c("Analysis","Target n","PD, pp","PR"),c(32,15,28,25),
+    c(source_note,"The M3 contrast compares women with a usual source of care with those without one.",pd_note,spec_note),pad=85)
+jack <- 100*ci[idx[c("M2","M3","change"),"Main"],]
+tbl("S9","Income gaps and paired changes by variance estimator",
+    cbind(c("M2 gap","M3 gap","M2 minus M3"),fmt(jack,4),fmt(taylor,4)),
+    c("Contrast","Stratified jackknife, pp","Taylor linearization, pp"),c(26,37,37),
+    c(sample_note,high_note,models_note,m3_note,"Estimates are percentage points (pp) with 95% confidence intervals. Both methods retain the covariance of the two gaps. Taylor linearization includes model fitting and the weighted standardization distribution."),pad=95)
+```
+
+```{r artwork, include=FALSE}
+# Physical dimensions in inches. Shapes distinguish series in grayscale.
+ink <- "#142F48"
+teal <- "#006B68"
+grey <- "#4B5968"
+guide <- "#D6DFE3"
+figure <- function(id, height, code) {
+  jpeg(file.path(out,paste0("Figure_",id,".jpg")),width=7.05,height=height,
+       units="in",res=1000,quality=100,pointsize=10,bg="white")
+  on.exit(dev.off())
+  par(mar=rep(0,4),family="sans",fg=ink,col=ink,xaxs="i",yaxs="i",lend=1)
+  plot.new()
+  plot.window(c(0,100),c(0,100))
+  force(code)
+}
+label <- function(x,y,s,align=0,bold=FALSE,col=ink,size=.94)
+  text(x,y,s,adj=c(align,.5),font=if(bold) 2 else 1,col=col,cex=size)
+figure(1,5.35,{
+  steps <- c("Sample adults","Women aged 40–60","Eligible for the menopause module",
+             "Reported symptoms in the past year","Valid response on medication use","Complete regression sample")
+  excluded <- c("Outside age or sex criteria","Outside module eligibility criteria",
+                "No symptoms or unknown status","Missing medication response","Incomplete covariates")
+  y <- seq(93,7,length.out=length(flow))
+  mid <- head(y,-1)+diff(y)/2
+  arrows(27,head(y,-1)-5.3,27,tail(y,-1)+5.5,length=.065,lwd=1.2,col=grey)
+  arrows(27,mid,58,mid,length=.06,lwd=1.1,col=grey)
+  rect(1,y-5.2,53,y+5.2,border=c(rep(ink,5),teal),lwd=1.25,col=c(rep("white",5),"#E4F3F1"))
+  label(27,y+1.95,steps,.5,TRUE)
+  label(27,y-2.1,paste("n =",format(flow,big.mark=",",trim=TRUE)),.5,col=teal)
+  label(60,mid+1.8,excluded,size=.90)
+  label(60,mid-2,paste("Excluded:",format(-diff(flow),big.mark=",",trim=TRUE)),col=grey,size=.87)
+})
+# The same scale and interval functions draw the three analytical figures.
+scale_x <- function(z,l,r,bottom,top,title,ticks=5) {
+  tick <- pretty(range(c(z,0)),n=ticks)
+  map <- function(v) l+(v-min(tick))/diff(range(tick))*(r-l)
+  segments(map(tick),bottom,map(tick),top,col=ifelse(tick==0,grey,guide),lwd=.9)
+  segments(l,bottom,r,bottom,col=grey)
+  label(map(tick),bottom-4,tick,.5,col=grey,size=.87)
+  label(mean(c(l,r)),bottom-10,title,.5,TRUE,size=.9)
+  map
+}
+draw_ci <- function(z,y,map,col=teal,pch=16) {
+  lo <- map(z[,2])
+  hi <- map(z[,3])
+  segments(lo,y,hi,y,col=col,lwd=1.8)
+  for(end in list(lo,hi)) segments(end,y-.85,end,y+.85,col=col,lwd=1.15)
+  points(map(z[,1]),y,pch=pch,col=col,cex=1.16,lwd=1.5,bg="white")
+}
+key <- function(x,y,s,color,symbol) {
+  points(x,y,pch=symbol,col=color,cex=1.16,lwd=1.5,bg="white")
+  label(x+2,y,s,col=color,size=.9)
+}
+figure(2,4.55,{
+  pair <- function(j) rbind(I1$models[[j]]$rate,E1$models[[j]]$rate)
+  crude <- pair(1)
+  adj <- pair(3)
+  y <- c(80,69,58,39,28,17)
+  key(34,96,"Crude",grey,22)
+  key(50,96,"Standardized",teal,16)
+  label(99,96,"Standardized % (95% CI)",1,TRUE,size=.87)
+  label(1,90,"Family income",bold=TRUE)
+  label(1,49,"Education",bold=TRUE)
+  label(2,y,c("<200%","200–399%","≥400%","High school or less","Some college or associate","Bachelor’s degree or higher"),size=.86)
+  map <- scale_x(rbind(crude,adj),34,75,12,86,"Current medication use (%)")
+  draw_ci(crude,y+1.8,map,grey,22)
+  draw_ci(adj,y-1.8,map)
+  label(99,y,fmt(adj),1,size=.9)
+})
+figure(3,3.45,{
+  y <- c(75,59,43,27)
+  label(1,93,"Standardization",bold=TRUE)
+  label(99,93,"Gap, pp (95% CI)",1,TRUE)
+  segments(1,87,99,87,col=grey)
+  label(1,y,c("M0   Crude","M1   Demographics","M2   + Health factors","M3   + Healthcare access"),size=.92)
+  map <- scale_x(gap,32,75,17,83,"High minus low income (percentage points)")
+  draw_ci(gap,y,map,c(ink,ink,teal,teal),c(15,15,16,16))
+  label(99,y,fmt(gap),1,size=.93)
+})
+figure("S1",4.2,{
+  y <- seq(77,20,length.out=length(spec))
+  m2 <- get_ci("M2")
+  m3 <- get_ci("M3")
+  delta <- get_ci("change")
+  label(1,94,"Analysis",bold=TRUE)
+  key(32,94,"M2",grey,22)
+  key(47,94,"M3",teal,16)
+  label(69,94,"B   Paired reduction",bold=TRUE)
+  label(26,94,"A",bold=TRUE)
+  segments(1,88,99,88,col=grey)
+  label(1,y,spec,size=.87)
+  left <- scale_x(rbind(m2,m3),26,61,13,84,"Income gap (pp)",4)
+  right <- scale_x(delta,69,98,13,84,"M2 minus M3 (pp)",4)
+  draw_ci(m2,y+1.8,left,grey,22)
+  draw_ci(m3,y-1.8,left)
+  draw_ci(delta,y,right,ink,18)
+})
+captions <- c("Study population selection, National Health Interview Survey, 2025.",
+  "Current prescription medication use for menopausal symptoms by family income and education.",
+  "Income differences in current prescription medication use for menopausal symptoms.",
+  "Sensitivity of income gaps and paired changes to model specification and target population.")
+details <- c(paste("The menopause module excludes women reporting hysterectomy, removal of both ovaries, current pregnancy or live birth in the past year. Counts are unweighted.",
+    sprintf("The regression sample includes %d current medication users.",sum(a$medication))),
+  paste("Income is expressed as a percentage of the family poverty threshold. Separate models for income and education standardize use to the weighted distribution of demographic and health characteristics (M2). Bars indicate 95% confidence intervals (CIs)."),
+  paste(high_note,models_note,m3_note,"Intervals are 95% CIs. pp = percentage points."),
+  paste("A. Income differences under M2 and M3. B. Within-sample change in the difference. Positive values indicate a smaller gap under M3.",high_note,
+        "M2 includes demographic and health factors.",m3_note,"Bars indicate 95% confidence intervals. pp = percentage points.",spec_note))
+ids <- c(1,2,3,"S1")
+doc("Figure_captions",c(para("Figure captions",14,TRUE,pad=110),
+    join(para(paste0("Figure ",ids,". ",captions),11,TRUE,pad=100),para(details,10.5,pad=75)),para(source_note)))
+```
+
+The output folder contains editable Word tables, separate JPEG figures and a Word caption sheet.
+
+```{r inventory}
+knitr::kable(data.frame(File=list.files(out,pattern="^(Figure|Table)_.*[.](docx|jpg)$")))
+```
